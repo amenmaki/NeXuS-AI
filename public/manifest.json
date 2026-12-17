@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "NeXuS — Executive AI Workspace",
+  "short_name": "NeXuS",
+  "description": "NeXuS Omni AI Workspace featuring Real-Time Voice Live, Media & Story Studio, APK/Web Dev Portal, and Offline Mode.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0b0f19",
+  "background_color": "#0b0f19",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

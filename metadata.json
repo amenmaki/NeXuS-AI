@@ -1,0 +1,12 @@
+{
+  "name": "NeXuS",
+  "description": "Executive AI Workspace featuring Entering App Boot Sequence, Cloud Active Sync, Email Verification, Security & Auth, and NeXuS Omni Lab.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
+

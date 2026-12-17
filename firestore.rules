@@ -1,0 +1,265 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    // Entity Validation: ChatSession
+    function isValidChatSession(data, userId, chatId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && data.id == chatId
+        && isValidId(data.id)
+        && data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity Validation: ChatMessage
+    function isValidChatMessage(data, userId, chatId, messageId) {
+      return data.keys().hasAll(['id', 'chatId', 'userId', 'role', 'text', 'seq', 'createdAt'])
+        && data.keys().hasOnly(['id', 'chatId', 'userId', 'role', 'text', 'seq', 'createdAt'])
+        && data.id is string
+        && data.id == messageId
+        && isValidId(data.id)
+        && data.chatId is string
+        && data.chatId == chatId
+        && isValidId(data.chatId)
+        && data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.role is string
+        && data.role.size() >= 1
+        && data.role.size() <= 10
+        && (data.role == 'user' || data.role == 'model')
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 32000
+        && data.seq is int
+        && data.seq >= 0
+        && data.seq <= 1000000
+        && data.createdAt is timestamp;
+    }
+
+    // Entity Validation: UserAgeProfile
+    function isValidUserAgeProfile(data, userId, docId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'ageGroup', 'dailyLimitMinutes', 'usedSecondsToday',
+          'usageDate', 'bonusMinutesToday', 'parentPinHash', 'bedtimeLockEnabled',
+          'bedtimeStartHour', 'bedtimeEndHour', 'safeModeEnabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'ageGroup', 'birthYear', 'dailyLimitMinutes', 'usedSecondsToday',
+          'usageDate', 'bonusMinutesToday', 'parentPinHash', 'bedtimeLockEnabled',
+          'bedtimeStartHour', 'bedtimeEndHour', 'safeModeEnabled', 'createdAt', 'updatedAt'
+        ])
+        && (!('birthYear' in data) || (data.birthYear is int && data.birthYear >= 1920 && data.birthYear <= 2026))
+        && data.id is string
+        && data.id == docId
+        && data.id == 'settings'
+        && isValidId(data.id)
+        && data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.ageGroup is string
+        && data.ageGroup.size() >= 5
+        && data.ageGroup.size() <= 16
+        && (data.ageGroup == 'adult' || data.ageGroup == 'under18')
+        && data.dailyLimitMinutes is int
+        && data.dailyLimitMinutes >= 5
+        && data.dailyLimitMinutes <= 1440
+        && data.usedSecondsToday is int
+        && data.usedSecondsToday >= 0
+        && data.usedSecondsToday <= 86400
+        && data.usageDate is string
+        && data.usageDate.size() == 10
+        && data.usageDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.bonusMinutesToday is int
+        && data.bonusMinutesToday >= 0
+        && data.bonusMinutesToday <= 480
+        && data.parentPinHash is string
+        && data.parentPinHash.size() <= 128
+        && data.bedtimeLockEnabled is bool
+        && data.bedtimeStartHour is int
+        && data.bedtimeStartHour >= 0
+        && data.bedtimeStartHour <= 23
+        && data.bedtimeEndHour is int
+        && data.bedtimeEndHour >= 0
+        && data.bedtimeEndHour <= 23
+        && data.safeModeEnabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Entity Validation: NexusApiKeyMeta
+    function isValidNexusApiKeyMeta(data, userId, keyId) {
+      return data.keys().hasAll(['id', 'userId', 'label', 'maskedKey', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'label', 'maskedKey', 'status', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && data.id == keyId
+        && isValidId(data.id)
+        && data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 60
+        && data.maskedKey is string
+        && data.maskedKey.size() >= 4
+        && data.maskedKey.size() <= 40
+        && data.status is string
+        && data.status.size() >= 5
+        && data.status.size() <= 16
+        && (data.status == 'active' || data.status == 'revoked')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // User Age Verification & Parental Control Profile
+    match /users/{userId}/profile/{docId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && docId == 'settings';
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'settings'
+        && isValidUserAgeProfile(incoming(), userId, docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'settings'
+        && isValidUserAgeProfile(incoming(), userId, docId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ageGroup', 'birthYear', 'dailyLimitMinutes', 'usedSecondsToday', 'usageDate',
+          'bonusMinutesToday', 'parentPinHash', 'bedtimeLockEnabled',
+          'bedtimeStartHour', 'bedtimeEndHour', 'safeModeEnabled', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // User NeXuS Developer API Key Registry (Masked Metadata Only)
+    match /users/{userId}/apiKeys/{keyId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(keyId);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(keyId)
+        && isValidNexusApiKeyMeta(incoming(), userId, keyId)
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(keyId)
+        && isValidNexusApiKeyMeta(incoming(), userId, keyId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().maskedKey == existing().maskedKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'label', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(keyId);
+    }
+
+    // User Chat Sessions Collection
+    match /users/{userId}/chats/{chatId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(chatId);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(chatId)
+        && isValidChatSession(incoming(), userId, chatId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(chatId)
+        && isValidChatSession(incoming(), userId, chatId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(chatId);
+
+      // Chat Messages Subcollection
+      match /messages/{messageId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && get(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.userId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(chatId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), userId, chatId, messageId)
+          && incoming().createdAt == request.time
+          && getAfter(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.userId == request.auth.uid;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(chatId)
+          && isValidId(messageId);
+      }
+    }
+  }
+}
