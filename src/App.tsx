@@ -16,7 +16,11 @@ import {
   Terminal,
   Sun,
   Moon,
-  WifiOff
+  WifiOff,
+  Hand,
+  Compass,
+  AlertTriangle,
+  BrainCircuit
 } from 'lucide-react';
 import { INITIAL_USER } from './mockData';
 import { UserAccount } from './types';
@@ -32,7 +36,11 @@ import { NexusApiModal } from './components/NexusApiModal';
 import { NexusLiveStudio } from './components/NexusLiveStudio';
 import { MediaStoryStudio } from './components/MediaStoryStudio';
 import { DevPortalStudio } from './components/DevPortalStudio';
+import { NexusIntelligenceHub } from './components/NexusIntelligenceHub';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { NexusHelperOverlay, StudioSubTabId, WorkspaceTabId } from './components/NexusHelperOverlay';
+import { JarvisHandHud } from './components/JarvisHandHud';
+import { AsiInterestChat } from './components/AsiInterestChat';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   AgeProfile,
@@ -47,8 +55,8 @@ import {
 import nexusLogo from './assets/images/nexus_logo_1787223537274.jpg';
 
 export default function App() {
-  // Navigation: NeXuS Omni Lab, NeXuS Live Voice, Video & Story Studio, APK/Web Dev Portal, Security & Auth
-  const [activeTab, setActiveTab] = useState<'ailab' | 'live' | 'studio' | 'dev' | 'security'>('ailab');
+  // Navigation: NeXuS Omni Lab, NeXuS Live Voice, Video & Story Studio, Maps/Research/Search, ASI Interest Chat, APK/Web Dev Portal, Security & Auth
+  const [activeTab, setActiveTab] = useState<'ailab' | 'live' | 'studio' | 'explore' | 'asi' | 'dev' | 'security'>('ailab');
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() => {
     try {
       return localStorage.getItem('nexus_theme_mode') === 'light' ? 'light' : 'dark';
@@ -61,6 +69,23 @@ export default function App() {
   const [showDebugPanel, setShowDebugPanel] = useState<boolean>(false);
   const [showApiModal, setShowApiModal] = useState<boolean>(false);
   const [showParentalModal, setShowParentalModal] = useState<boolean>(false);
+  const [jarvisHudOpen, setJarvisHudOpen] = useState<boolean>(false);
+  const [jarvisMovedCount, setJarvisMovedCount] = useState<number>(0);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onMovedCount = (ev: Event) => {
+      const count = Number((ev as CustomEvent<number>).detail ?? 0);
+      setJarvisMovedCount(Number.isFinite(count) ? count : 0);
+    };
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('nexus-jarvis-moved-count', onMovedCount);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => {
+      window.removeEventListener('nexus-jarvis-moved-count', onMovedCount);
+      window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    };
+  }, []);
 
   // Firebase Auth State
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -408,6 +433,21 @@ export default function App() {
               <span className="hidden xl:inline">{themeMode === 'dark' ? 'Light' : 'Black'}</span>
             </button>
 
+            {/* Global NeXuLa Hand Gesture Control Toggle */}
+            <button
+              type="button"
+              onClick={() => setJarvisHudOpen(prev => !prev)}
+              title="Toggle NeXuLa Hand Gesture Control (Move chats & control all NeXuS features by hand)"
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                jarvisHudOpen
+                  ? 'bg-gradient-to-r from-cyan-600 to-indigo-600 border-cyan-400 text-white shadow-md shadow-cyan-500/25'
+                  : 'bg-slate-100 dark:bg-slate-800/70 hover:bg-slate-200 dark:hover:bg-slate-800 border-slate-300 dark:border-slate-700 text-cyan-700 dark:text-cyan-300'
+              }`}
+            >
+              <Hand className={`w-3.5 h-3.5 ${jarvisHudOpen ? 'text-cyan-200' : 'text-cyan-600 dark:text-cyan-400'}`} />
+              <span className="hidden md:inline">NeXuLa Hand</span>
+            </button>
+
             {/* Get NeXuS API Button */}
             <button
               id="get-nexus-api-btn"
@@ -533,7 +573,33 @@ export default function App() {
             }`}
           >
             <Clapperboard className="w-4 h-4 text-purple-500 dark:text-purple-300" />
-            <span>Video, Image &amp; Story Studio</span>
+            <span>Video, Voice &amp; Music Studio</span>
+          </button>
+
+          <button
+            id="tab-explore"
+            onClick={() => setActiveTab('explore')}
+            className={`flex items-center gap-2 px-4 sm:px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'explore'
+                ? 'bg-gradient-to-r from-cyan-600 to-teal-600 text-white shadow-lg shadow-cyan-600/25'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800/40 border border-transparent'
+            }`}
+          >
+            <Compass className="w-4 h-4 text-cyan-500 dark:text-cyan-300" />
+            <span>Maps, Research &amp; Match</span>
+          </button>
+
+          <button
+            id="tab-asi"
+            onClick={() => setActiveTab('asi')}
+            className={`flex items-center gap-2 px-4 sm:px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'asi'
+                ? 'bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white shadow-lg shadow-violet-600/25'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800/40 border border-transparent'
+            }`}
+          >
+            <BrainCircuit className="w-4 h-4 text-violet-500 dark:text-fuchsia-300" />
+            <span>ASI</span>
           </button>
 
           <button
@@ -563,6 +629,25 @@ export default function App() {
           </button>
         </nav>
 
+        {/* Sticky Google Maps Demo Quota Exceeded Warning Banner */}
+        {mapsQuotaExceeded && (
+          <div className="sticky top-0 z-50 bg-amber-500 text-slate-950 px-4 py-2 text-xs font-bold flex flex-wrap items-center justify-center gap-2 shadow-md">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              You&apos;ve reached the request limit for the free API key. To keep exploring with your own key, check out{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-extrabold"
+              >
+                this guide on quota limits and using your own Google Cloud API key
+              </a>
+              .
+            </span>
+          </div>
+        )}
+
         {/* Main Workspace Canvas */}
         <main className="flex-1 p-2 sm:p-4 lg:p-8 max-w-7xl w-full mx-auto space-y-4 sm:space-y-6">
           {/* ======================= TAB 1: NEXUS OMNI LAB ======================= */}
@@ -582,6 +667,8 @@ export default function App() {
                 onOpenParentalControls={() => setShowParentalModal(true)}
                 themeMode={themeMode}
                 onChangeThemeMode={setThemeMode}
+                jarvisHudOpen={jarvisHudOpen}
+                onToggleJarvisHud={() => setJarvisHudOpen(prev => !prev)}
               />
             </div>
           )}
@@ -609,6 +696,25 @@ export default function App() {
             </div>
           )}
 
+          {/* ======================= TAB 3b: MAPS, DEEP RESEARCH & SMART SEARCH HUB ======================= */}
+          {activeTab === 'explore' && (
+            <div id="view-explore" className="space-y-6">
+              <NexusIntelligenceHub />
+            </div>
+          )}
+
+          {/* ======================= TAB 3c: ASI INTEREST-LOCKED CHAT ======================= */}
+          {activeTab === 'asi' && (
+            <div id="view-asi" className="space-y-6">
+              <AsiInterestChat
+                userId={firebaseUser?.uid || null}
+                isTimeLocked={isYouthTimeLocked}
+                onOpenParentalControls={() => setShowParentalModal(true)}
+                safeMode={Boolean(ageProfile?.ageGroup === 'under18' && ageProfile?.safeModeEnabled)}
+              />
+            </div>
+          )}
+
           {/* ======================= TAB 4: APK / WEB DEVELOPER PORTAL & USB ADB ======================= */}
           {activeTab === 'dev' && (
             <div id="view-dev" className="space-y-6">
@@ -630,6 +736,51 @@ export default function App() {
             </div>
           )}
         </main>
+
+        {/* Global Floating Bixby-Style NeXuS System Helper (1-4 Wake Voices & All Permissions) */}
+        <NexusHelperOverlay
+          activeTab={activeTab}
+          themeMode={themeMode}
+          isCloudConnected={isCloudConnected}
+          userId={firebaseUser?.uid || null}
+          onNavigateTab={(tab: WorkspaceTabId, studioSubTab?: StudioSubTabId) => {
+            if (tab === 'studio' && studioSubTab) {
+              (window as any).__nexusPendingStudioSubTab = studioSubTab;
+              window.dispatchEvent(new CustomEvent('nexus-studio-subtab', { detail: studioSubTab }));
+            }
+            setActiveTab(tab);
+          }}
+          onSetThemeMode={mode => setThemeMode(mode)}
+          onToggleCloud={connect => {
+            setIsCloudConnected(connect);
+            if (connect) triggerManualSync();
+          }}
+          onTriggerSync={triggerManualSync}
+          onOpenModal={modal => {
+            if (modal === 'api') setShowApiModal(true);
+            else if (modal === 'debug') setShowDebugPanel(true);
+            else if (modal === 'parental' && ageProfile) setShowParentalModal(true);
+          }}
+        />
+
+        {/* Global App-Wide NeXuLa Hand Control HUD */}
+        <JarvisHandHud
+          isOpen={jarvisHudOpen}
+          onClose={() => setJarvisHudOpen(false)}
+          activeTab={activeTab}
+          themeMode={themeMode}
+          movedCount={jarvisMovedCount}
+          onNavigateTab={(tab: WorkspaceTabId, studioSubTab?: StudioSubTabId) => {
+            if (tab === 'studio' && studioSubTab) {
+              (window as any).__nexusPendingStudioSubTab = studioSubTab;
+              window.dispatchEvent(new CustomEvent('nexus-studio-subtab', { detail: studioSubTab }));
+            }
+            setActiveTab(tab);
+          }}
+          onOpenHelper={() => window.dispatchEvent(new CustomEvent('nexus-open-helper'))}
+          onToggleTheme={() => setThemeMode(m => (m === 'dark' ? 'light' : 'dark'))}
+          onResetChats={() => window.dispatchEvent(new CustomEvent('nexus-jarvis-reset-chats'))}
+        />
       </div>
     </ErrorBoundary>
   );

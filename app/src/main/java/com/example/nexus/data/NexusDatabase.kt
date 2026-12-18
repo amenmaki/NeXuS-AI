@@ -57,6 +57,58 @@ class NexusDatabase(private val context: Context) {
   private val _analytics = MutableStateFlow(AnalyticsInsight())
   val analytics: StateFlow<AnalyticsInsight> = _analytics.asStateFlow()
 
+  // 1-to-4 Wake-Up Voice Profiles (Bixby-style Wake Words)
+  private val _activeWakeVoiceCount = MutableStateFlow(
+    prefs.getInt("wake_voice_count", 1).coerceIn(1, 4)
+  )
+  val activeWakeVoiceCount: StateFlow<Int> = _activeWakeVoiceCount.asStateFlow()
+
+  private val _wakeVoiceProfiles = MutableStateFlow(loadInitialWakeVoices())
+  val wakeVoiceProfiles: StateFlow<List<WakeVoiceProfile>> = _wakeVoiceProfiles.asStateFlow()
+
+  private fun loadInitialWakeVoices(): List<WakeVoiceProfile> {
+    val defaultPhrases = listOf("Hey NeXuS", "NeXuS Wake Up", "Open NeXuS", "NeXuS Pro")
+    val defaultSpeakers = listOf("Primary Voice", "Voice 2", "Voice 3", "Voice 4")
+    return (1..4).map { slot ->
+      WakeVoiceProfile(
+        slotIndex = slot,
+        speakerName = prefs.getString("wake_speaker_$slot", defaultSpeakers[slot - 1]) ?: defaultSpeakers[slot - 1],
+        wakePhrase = prefs.getString("wake_phrase_$slot", defaultPhrases[slot - 1]) ?: defaultPhrases[slot - 1],
+        responseStyle = prefs.getString("wake_style_$slot", "Balanced") ?: "Balanced",
+        enrolledSampleLabel = prefs.getString("wake_sample_$slot", "Ready (Tap Enroll)") ?: "Ready (Tap Enroll)",
+        enabled = slot <= prefs.getInt("wake_voice_count", 1)
+      )
+    }
+  }
+
+  fun setWakeVoiceCount(count: Int) {
+    val clamped = count.coerceIn(1, 4)
+    _activeWakeVoiceCount.value = clamped
+    prefs.edit().putInt("wake_voice_count", clamped).apply()
+    _wakeVoiceProfiles.value = _wakeVoiceProfiles.value.map { profile ->
+      profile.copy(enabled = profile.slotIndex <= clamped)
+    }
+  }
+
+  fun updateWakeVoiceSlot(slotIndex: Int, speakerName: String, wakePhrase: String, enrolledLabel: String? = null) {
+    val updated = _wakeVoiceProfiles.value.map { profile ->
+      if (profile.slotIndex == slotIndex) {
+        val nextSample = enrolledLabel ?: profile.enrolledSampleLabel
+        prefs.edit()
+          .putString("wake_speaker_$slotIndex", speakerName)
+          .putString("wake_phrase_$slotIndex", wakePhrase)
+          .putString("wake_sample_$slotIndex", nextSample)
+          .apply()
+        profile.copy(
+          speakerName = speakerName,
+          wakePhrase = wakePhrase,
+          enrolledSampleLabel = nextSample
+        )
+      } else profile
+    }
+    _wakeVoiceProfiles.value = updated
+  }
+
   private fun loadUser(): UserAccount {
     val email = prefs.getString("user_email", "amenmaki13@gmail.com") ?: "amenmaki13@gmail.com"
     val isVerified = prefs.getBoolean("user_is_verified", true)

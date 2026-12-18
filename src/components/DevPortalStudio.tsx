@@ -465,6 +465,20 @@ export const DevPortalStudio: React.FC = () => {
               </div>
             </div>
 
+            {target === 'apk' && (
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-[11px] text-slate-700 dark:text-slate-200">
+                <div className="font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>Samsung Crash Fix &amp; Bixby System Mode Ready</span>
+                </div>
+                <ul className="space-y-1 text-slate-600 dark:text-slate-300 leading-relaxed">
+                  <li>· Startup crash (&ldquo;NeXuS has stopped.&rdquo;): guarded <code className="font-mono">enableEdgeToEdge()</code>, switched to Material dark theme for Android 7/8, added <code className="font-mono">NexusApplication</code> crash handler, and made TTS/mic init lazy.</li>
+                  <li>· Bixby System Helper: <code className="font-mono">VoiceInteractionService</code>, <code className="font-mono">AccessibilityService</code>, <code className="font-mono">NexusWakeWordService</code>, and 1–4 wake-voice slots enabled in <code className="font-mono">app/</code>.</li>
+                  <li>· Rebuild &amp; reinstall cleanly over USB: <code className="font-mono">./gradlew assembleDebug &amp;&amp; adb install -r -d app/build/outputs/apk/debug/app-debug.apk</code></li>
+                </ul>
+              </div>
+            )}
+
             {/* Copyable Commands */}
             <div className="space-y-2">
               <div className="text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 flex items-center gap-1.5">

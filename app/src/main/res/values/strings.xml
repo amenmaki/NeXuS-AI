@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">NeXuS</string>
+    <string name="nexus_accessibility_description">Allows NeXuS Helper to perform Bixby-style system actions, voice navigation, notifications, and app control on your behalf.</string>
+    <string name="nexus_assistant_service_label">NeXuS Voice Helper</string>
 </resources>

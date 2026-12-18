@@ -25,6 +25,7 @@ export default defineConfig({
       manifest: false,
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff2,json}'],
+        globIgnores: ['**/mediapipe-wasm/**'],
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api/],
         runtimeCaching: [

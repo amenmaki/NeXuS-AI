@@ -28,5 +28,26 @@
       "type": "image/png",
       "purpose": "maskable"
     }
+  ],
+  "prefer_related_applications": false,
+  "related_applications": [
+    {
+      "platform": "webapp",
+      "url": "https://ais-dev-iaemgbnnd4ceizpqvepl7d-77442611407.europe-west3.run.app/manifest.json"
+    },
+    {
+      "platform": "webapp",
+      "url": "https://ais-pre-iaemgbnnd4ceizpqvepl7d-77442611407.europe-west3.run.app/manifest.json"
+    },
+    {
+      "platform": "play",
+      "id": "com.example"
+    }
+  ],
+  "protocol_handlers": [
+    {
+      "protocol": "web+nexus",
+      "url": "/?launch=%s"
+    }
   ]
 }

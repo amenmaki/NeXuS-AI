@@ -5,7 +5,7 @@ import {
   Mic, Square, Volume2, VolumeX, AudioLines, X,
   Globe, Paperclip, ImagePlus, Search, Pencil, Check, Download,
   Lock, Clock, ExternalLink, Wand2, RotateCcw, Palette, Sun, Moon, WifiOff, Cpu, KeyRound,
-  Smile, ArrowUp, SlidersHorizontal, Copy, Link2, Code2, Plug, PanelLeft
+  Smile, ArrowUp, SlidersHorizontal, Copy, Link2, Code2, Plug, PanelLeft, Hand, Move
 } from 'lucide-react';
 import {
   VoiceStudioModal,
@@ -120,6 +120,8 @@ interface AILabProps {
   onOpenParentalControls?: () => void;
   themeMode?: 'dark' | 'light';
   onChangeThemeMode?: (mode: 'dark' | 'light') => void;
+  jarvisHudOpen?: boolean;
+  onToggleJarvisHud?: () => void;
 }
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -333,6 +335,8 @@ export default function AILab({
   onOpenParentalControls,
   themeMode = 'dark',
   onChangeThemeMode,
+  jarvisHudOpen: externalJarvisHudOpen,
+  onToggleJarvisHud,
 }: AILabProps) {
   const isOnline = useOnlineStatus();
   const uid = firebaseUser?.uid || null;
@@ -364,6 +368,96 @@ export default function AILab({
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
   const [showThemeLab, setShowThemeLab] = useState(false);
+
+  // J.A.R.V.I.S. Spatial Hand-Movable Chat State (synced with global App-wide JarvisHandHud)
+  const [localJarvisHudOpen, setLocalJarvisHudOpen] = useState(false);
+  const jarvisHudOpen = externalJarvisHudOpen ?? localJarvisHudOpen;
+  const toggleJarvisHud = useCallback(() => {
+    if (onToggleJarvisHud) {
+      onToggleJarvisHud();
+    } else {
+      setLocalJarvisHudOpen(prev => !prev);
+    }
+  }, [onToggleJarvisHud]);
+
+  const [jarvisGrabbedMsgId, setJarvisGrabbedMsgId] = useState<string | null>(null);
+  const [chatOffsets, setChatOffsets] = useState<Record<string, { x: number; y: number; z: number }>>({});
+  const jarvisZCounterRef = useRef<number>(30);
+  const chatScrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const handleMoveChat = useCallback((msgId: string, dx: number, dy: number) => {
+    jarvisZCounterRef.current += 1;
+    const nextZ = jarvisZCounterRef.current;
+    setChatOffsets(prev => {
+      const curr = prev[msgId] || { x: 0, y: 0, z: nextZ };
+      const clampX = Math.max(-520, Math.min(520, curr.x + dx));
+      const clampY = Math.max(-520, Math.min(520, curr.y + dy));
+      return {
+        ...prev,
+        [msgId]: { x: clampX, y: clampY, z: nextZ },
+      };
+    });
+  }, []);
+
+  const handleResetChatPositions = useCallback(() => {
+    setChatOffsets({});
+    setJarvisGrabbedMsgId(null);
+  }, []);
+
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('nexus-jarvis-moved-count', { detail: Object.keys(chatOffsets).length }));
+  }, [chatOffsets]);
+
+  useEffect(() => {
+    const onMoveEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ msgId?: string; dx?: number; dy?: number }>).detail;
+      if (detail?.msgId && typeof detail.dx === 'number' && typeof detail.dy === 'number') {
+        handleMoveChat(detail.msgId, detail.dx, detail.dy);
+      }
+    };
+    const onResetEvent = () => handleResetChatPositions();
+    const onGrabEvent = (ev: Event) => {
+      const msgId = (ev as CustomEvent<string | null>).detail ?? null;
+      setJarvisGrabbedMsgId(msgId);
+    };
+    window.addEventListener('nexus-jarvis-move-chat', onMoveEvent);
+    window.addEventListener('nexus-jarvis-reset-chats', onResetEvent);
+    window.addEventListener('nexus-jarvis-grab-change', onGrabEvent);
+    return () => {
+      window.removeEventListener('nexus-jarvis-move-chat', onMoveEvent);
+      window.removeEventListener('nexus-jarvis-reset-chats', onResetEvent);
+      window.removeEventListener('nexus-jarvis-grab-change', onGrabEvent);
+    };
+  }, [handleMoveChat, handleResetChatPositions]);
+
+  const handleStartPointerDragChat = useCallback(
+    (msgId: string, e: React.PointerEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setJarvisGrabbedMsgId(msgId);
+      let lastX = e.clientX;
+      let lastY = e.clientY;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - lastX;
+        const dy = ev.clientY - lastY;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        handleMoveChat(msgId, dx, dy);
+      };
+
+      const onUp = () => {
+        setJarvisGrabbedMsgId(null);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [handleMoveChat]
+  );
+
   const [bubbleStyle, setBubbleStyle] = useState<ChatBubbleStyle>(() => {
     const saved = localStorage.getItem('nexus_bubble_style');
     if (saved === 'multibubble' || saved === 'glass' || saved === 'minimal' || saved === 'classic') {
@@ -2614,6 +2708,21 @@ export default function AILab({
               <span className="hidden lg:inline">Theme Lab</span>
             </button>
 
+            {/* NeXuLa Hand HUD (OpenCV / Webcam App-Wide & Chat Mover) */}
+            <button
+              type="button"
+              onClick={toggleJarvisHud}
+              title="Open NeXuLa Hand Gesture HUD (Move chats & control all NeXuS features)"
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
+                jarvisHudOpen
+                  ? 'bg-gradient-to-r from-cyan-600 to-indigo-600 text-white border-cyan-400 shadow'
+                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Hand className={`w-3.5 h-3.5 ${jarvisHudOpen ? 'text-cyan-200' : 'text-cyan-500'}`} />
+              <span className="hidden sm:inline">NeXuLa Hand</span>
+            </button>
+
             {/* Live Web Search Toggle */}
             <button
               type="button"
@@ -3138,8 +3247,9 @@ export default function AILab({
           )}
 
           <div
+            ref={chatScrollContainerRef}
             style={filterInlineStyle}
-            className="relative z-10 flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 transition-[filter] duration-300"
+            className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-4 transition-[filter] duration-300"
           >
           {isLoadingMessages && (!activeSession?.messages || activeSession.messages.length === 0) && (
             <div className="flex items-center justify-center py-8 text-xs text-slate-500 dark:text-slate-400 gap-2">
@@ -3152,6 +3262,8 @@ export default function AILab({
             const isPlayingThis = playingMsgId === msg.id;
             const isLoadingThis = loadingTtsId === msg.id;
             const isEditingThisMsg = editingMsgId === msg.id;
+            const spatialOffset = chatOffsets[msg.id];
+            const isGrabbedByJarvis = jarvisGrabbedMsgId === msg.id;
             const hasPrecedingUser =
               msg.role === 'model' &&
               activeSession.messages.slice(0, msgIndex).some(m => m.role === 'user');
@@ -3165,10 +3277,43 @@ export default function AILab({
             return (
               <div
                 key={msg.id}
+                data-jarvis-msg-id={msg.id}
+                style={
+                  spatialOffset
+                    ? {
+                        transform: `translate3d(${spatialOffset.x}px, ${spatialOffset.y}px, 0)`,
+                        zIndex: isGrabbedByJarvis ? 999 : spatialOffset.z,
+                        position: 'relative',
+                      }
+                    : isGrabbedByJarvis
+                      ? { zIndex: 999, position: 'relative' }
+                      : undefined
+                }
                 className={`group flex items-start gap-3 ${
                   msg.role === 'user' ? 'justify-end' : 'justify-start'
+                } ${
+                  isGrabbedByJarvis
+                    ? 'ring-2 ring-cyan-400 bg-cyan-500/5 rounded-2xl p-1 shadow-[0_0_24px_rgba(34,211,238,0.4)]'
+                    : spatialOffset
+                      ? 'transition-shadow'
+                      : ''
                 }`}
               >
+                {(jarvisHudOpen || spatialOffset) && (
+                  <button
+                    type="button"
+                    data-jarvis-move-handle="true"
+                    onPointerDown={e => handleStartPointerDragChat(msg.id, e)}
+                    title="Move chat card (drag or pinch in front of NeXuLa camera)"
+                    className={`mt-1.5 p-1.5 rounded-lg border shrink-0 cursor-grab active:cursor-grabbing touch-none ${
+                      isGrabbedByJarvis
+                        ? 'bg-amber-500 text-slate-950 border-amber-300'
+                        : 'bg-cyan-500/15 hover:bg-cyan-500/30 border-cyan-500/40 text-cyan-600 dark:text-cyan-300'
+                    }`}
+                  >
+                    <Move className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 {msg.role === 'model' && (
                   <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-cyan-500 flex items-center justify-center text-white shrink-0 shadow-md">
                     <Bot className="w-4 h-4" />

@@ -12,6 +12,9 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@mediapipe/tasks-vision": "^1.4.0",
+    "@types/google.maps": "^3.67.1",
+    "@vis.gl/react-google-maps": "^1.10.2",
     "clsx": "^2.1.1",
     "cors": "^2.8.6",
     "express": "^5.2.1",

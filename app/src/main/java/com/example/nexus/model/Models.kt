@@ -58,7 +58,7 @@ data class MeetingSummary(
   val executiveOverview: String,
   val keyDecisions: List<String>,
   val actionItems: List<ActionItem>,
-  val sentimentScore: Int = 94, // 0-100%
+  val sentimentScore: Int = 94,
   val sentimentSummary: String = "Highly Collaborative & Action-Oriented",
   val topicsCovered: List<String> = emptyList()
 )
@@ -122,6 +122,22 @@ data class VoiceCommandLog(
   val actionExecuted: String,
   val timestamp: String,
   val success: Boolean = true
+)
+
+data class WakeVoiceProfile(
+  val slotIndex: Int, // 1 to 4
+  val speakerName: String,
+  val wakePhrase: String,
+  val responseStyle: String = "Balanced",
+  val enrolledSampleLabel: String = "Not enrolled yet",
+  val enabled: Boolean = true
+)
+
+data class PermissionStatusItem(
+  val key: String,
+  val title: String,
+  val description: String,
+  val granted: Boolean
 )
 
 data class AnalyticsInsight(

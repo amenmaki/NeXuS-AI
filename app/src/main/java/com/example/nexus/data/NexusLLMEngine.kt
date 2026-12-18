@@ -1,19 +1,45 @@
 package com.example.nexus.data
 
+import android.content.Context
 import com.example.nexus.model.*
+import com.example.nexus.service.NexusDeviceController
 import kotlinx.coroutines.delay
 import java.util.Locale
 
-class NexusLLMEngine(private val database: NexusDatabase) {
+class NexusLLMEngine(
+  private val database: NexusDatabase,
+  private val appContext: Context? = null
+) {
 
-  // NLP Command Parser & Execution
   suspend fun processVoiceCommand(input: String): VoiceCommandResult {
-    delay(400) // Realistic LLM inference simulation
+    delay(250)
     val query = input.trim().lowercase(Locale.getDefault())
+
+    // 1. Bixby-Style Device & App System Commands when running on Android
+    if (appContext != null) {
+      val (handled, deviceMsg) = NexusDeviceController.executeSystemCommand(appContext, input)
+      if (handled) {
+        database.logVoiceCommand(input, deviceMsg, true)
+        return VoiceCommandResult(
+          speechResponse = deviceMsg,
+          actionDetails = deviceMsg,
+          category = "DEVICE_CONTROL",
+          success = true
+        )
+      }
+      if (deviceMsg.isNotBlank() && (query.startsWith("open ") || query.startsWith("launch ") || query.contains("go back") || query.contains("recent") || query.contains("notification"))) {
+        database.logVoiceCommand(input, deviceMsg, false)
+        return VoiceCommandResult(
+          speechResponse = deviceMsg,
+          actionDetails = deviceMsg,
+          category = "DEVICE_CONTROL",
+          success = false
+        )
+      }
+    }
 
     return when {
       query.contains("schedule") || query.contains("meeting") || query.contains("calendar") || query.contains("book") -> {
-        // Extract title or create smart meeting
         val title = when {
           query.contains("sprint") -> "Sprint Planning & Alignment"
           query.contains("architecture") -> "NeXuS 5.3 Pro Architecture Review"
@@ -53,7 +79,7 @@ class NexusLLMEngine(private val database: NexusDatabase) {
 
         val task = TaskItem(
           title = taskTitle.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() },
-          description = "Created via NeXuS Voice Assistant natural language command.",
+          description = "Created via NeXuS Voice Helper command.",
           priority = priority,
           dueDate = "Tomorrow, 5:00 PM",
           category = "Voice Created"
@@ -111,12 +137,11 @@ class NexusLLMEngine(private val database: NexusDatabase) {
       }
 
       else -> {
-        // General NeXuS 5.3 Pro LLM Query
-        val answer = "NeXuS 5.3 Pro: I have processed your instruction across ${database.contextMemories.value.size} active memory vectors. All systems, real-time caption pipelines, and cloud replication are nominal."
-        database.logVoiceCommand(input, "General NLP Query Handled", true)
+        val answer = "NeXuS Helper ready: Processed '${input.trim()}' across ${database.contextMemories.value.size} context memories."
+        database.logVoiceCommand(input, "NeXuS Helper Command Handled", true)
         VoiceCommandResult(
           speechResponse = answer,
-          actionDetails = "Processed by NeXuS 5.3 Pro Context Engine",
+          actionDetails = "Processed by NeXuS Bixby Helper",
           category = "NLP_QUERY",
           success = true
         )
@@ -124,7 +149,6 @@ class NexusLLMEngine(private val database: NexusDatabase) {
     }
   }
 
-  // Generate meeting summary from audio/captions
   fun generateExecutiveSummaryFromLive(captions: List<CaptionEntry>): MeetingSummary {
     val title = "NeXuS Executive Video Conference"
     val duration = "${(24..45).random()} mins"

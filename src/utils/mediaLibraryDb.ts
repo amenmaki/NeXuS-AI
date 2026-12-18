@@ -1,4 +1,4 @@
-export type StoredMediaKind = 'video' | 'image';
+export type StoredMediaKind = 'video' | 'image' | 'audio';
 
 export interface StoredMediaRecord {
   id: string;
@@ -132,13 +132,16 @@ export async function saveMediaToLibrary(input: {
   model?: string;
 }): Promise<StoredMediaEntry | null> {
   try {
-    const defaultMime = input.kind === 'video' ? 'video/webm' : 'image/png';
+    const defaultMime =
+      input.kind === 'video' ? 'video/webm' : input.kind === 'audio' ? 'audio/wav' : 'image/png';
+    const fallbackTitle =
+      input.kind === 'video' ? 'NeXuS Video' : input.kind === 'audio' ? 'NeXuS Voice' : 'NeXuS Image';
     const resolved = await resolveSrcToBlobOrRemote(input.src, input.mimeType || defaultMime);
     const id = input.id || `${input.kind}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const record: StoredMediaRecord = {
       id,
       kind: input.kind,
-      title: (input.title || input.prompt || (input.kind === 'video' ? 'NeXuS Video' : 'NeXuS Image')).slice(0, 120),
+      title: (input.title || input.prompt || fallbackTitle).slice(0, 120),
       prompt: (input.prompt || '').slice(0, 400),
       mimeType: resolved.mimeType,
       aspectRatio: input.aspectRatio,

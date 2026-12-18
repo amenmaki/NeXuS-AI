@@ -35,23 +35,36 @@ import kotlinx.coroutines.launch
 fun VoiceAssistantScreen(
   database: NexusDatabase,
   llmEngine: NexusLLMEngine,
-  voiceManager: VoiceAssistantManager
+  voiceManager: VoiceAssistantManager,
+  onRequestAllPermissions: () -> Unit = {},
+  onToggleWakeService: (Boolean) -> Unit = {},
+  onReadPermissionStates: () -> List<PermissionStatusItem> = { emptyList() },
+  onOpenSystemSpecialSetting: (String) -> Unit = {}
 ) {
   val isListening by voiceManager.isListening.collectAsState()
+  val isWakeArmed by voiceManager.isWakeArmed.collectAsState()
+  val lastMatchedVoice by voiceManager.lastMatchedVoiceSlot.collectAsState()
   val isSpeaking by voiceManager.isSpeaking.collectAsState()
   val spokenText by voiceManager.spokenText.collectAsState()
   val assistantResponse by voiceManager.assistantResponse.collectAsState()
   val amplitudes by voiceManager.soundWaveAmplitudes.collectAsState()
   val memories by database.contextMemories.collectAsState()
   val voiceLogs by database.voiceLogs.collectAsState()
+  val activeWakeCount by database.activeWakeVoiceCount.collectAsState()
+  val wakeProfiles by database.wakeVoiceProfiles.collectAsState()
   val coroutineScope = rememberCoroutineScope()
 
-  var selectedSubTab by remember { mutableStateOf(0) } // 0: Voice Orb & NLP Terminal, 1: NeXuS 5.3 Memory Bank
+  var selectedSubTab by remember { mutableStateOf(0) } // 0: Voice Helper, 1: Memory Bank, 2: Wake (1-4) & Permissions
   var textPromptInput by remember { mutableStateOf("") }
   var isProcessing by remember { mutableStateOf(false) }
   var lastResult by remember { mutableStateOf<VoiceCommandResult?>(null) }
   var memorySearchQuery by remember { mutableStateOf("") }
   var showAddMemoryDialog by remember { mutableStateOf(false) }
+  var permissionStates by remember { mutableStateOf(onReadPermissionStates()) }
+
+  LaunchedEffect(selectedSubTab) {
+    permissionStates = onReadPermissionStates()
+  }
 
   // Pulsing animation for the Voice Orb
   val infiniteTransition = rememberInfiniteTransition(label = "orb")
@@ -71,7 +84,7 @@ fun VoiceAssistantScreen(
       .background(NexusBackground)
       .padding(horizontal = 16.dp)
   ) {
-    // Mode Switcher Tabs
+    // Mode Switcher Tabs (Voice Helper | Memory | Wake 1-4 & Perms)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -95,12 +108,12 @@ fun VoiceAssistantScreen(
             imageVector = Icons.Default.GraphicEq,
             contentDescription = null,
             tint = if (selectedSubTab == 0) NexusIndigoLight else NexusTextMuted,
-            modifier = Modifier.size(16.dp)
+            modifier = Modifier.size(15.dp)
           )
-          Spacer(modifier = Modifier.width(6.dp))
+          Spacer(modifier = Modifier.width(4.dp))
           Text(
-            text = "NeXuS Voice Assistant",
-            fontSize = 12.sp,
+            text = "Helper",
+            fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = if (selectedSubTab == 0) NexusTextPrimary else NexusTextMuted
           )
@@ -121,21 +134,50 @@ fun VoiceAssistantScreen(
             imageVector = Icons.Default.Psychology,
             contentDescription = null,
             tint = if (selectedSubTab == 1) NexusIndigoLight else NexusTextMuted,
-            modifier = Modifier.size(16.dp)
+            modifier = Modifier.size(15.dp)
           )
-          Spacer(modifier = Modifier.width(6.dp))
+          Spacer(modifier = Modifier.width(4.dp))
           Text(
-            text = "Context Memory (${memories.size})",
-            fontSize = 12.sp,
+            text = "Memory (${memories.size})",
+            fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = if (selectedSubTab == 1) NexusTextPrimary else NexusTextMuted
+          )
+        }
+      }
+
+      Box(
+        modifier = Modifier
+          .weight(1.1f)
+          .clip(RoundedCornerShape(8.dp))
+          .background(if (selectedSubTab == 2) NexusSurfaceVariant else Color.Transparent)
+          .clickable {
+            selectedSubTab = 2
+            permissionStates = onReadPermissionStates()
+          }
+          .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Icon(
+            imageVector = Icons.Default.Security,
+            contentDescription = null,
+            tint = if (selectedSubTab == 2) NexusEmerald else NexusTextMuted,
+            modifier = Modifier.size(15.dp)
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(
+            text = "Wake ($activeWakeCount) & Perms",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (selectedSubTab == 2) NexusTextPrimary else NexusTextMuted
           )
         }
       }
     }
 
     if (selectedSubTab == 0) {
-      // VOICE ASSISTANT ORB & NLP COMMAND TERMINAL
+      // VOICE ASSISTANT ORB & BIXBY SYSTEM COMMAND TERMINAL
       LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -169,11 +211,14 @@ fun VoiceAssistantScreen(
                     modifier = Modifier
                       .size(8.dp)
                       .clip(CircleShape)
-                      .background(if (isSpeaking) NexusEmerald else if (isListening) NexusRose else Color.White)
+                      .background(if (isSpeaking) NexusEmerald else if (isListening) NexusRose else if (isWakeArmed) NexusCyan else Color.White)
                   )
                   Spacer(modifier = Modifier.width(6.dp))
                   Text(
-                    text = if (isSpeaking) "NEXUS SPEAKING" else if (isListening) "LISTENING TO VOICE..." else "NEXUS 5.3 PRO ACTIVE",
+                    text = if (isSpeaking) "NEXUS SPEAKING"
+                    else if (isListening) "LISTENING TO VOICE..."
+                    else if (isWakeArmed) "WAKE ARMED ($activeWakeCount VOICES)"
+                    else "NEXUS BIXBY HELPER READY",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -189,6 +234,13 @@ fun VoiceAssistantScreen(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.clickable { voiceManager.stopSpeaking() }
                   )
+                } else if (lastMatchedVoice != null) {
+                  Text(
+                    text = lastMatchedVoice?.speakerName ?: "",
+                    fontSize = 11.sp,
+                    color = NexusCyan,
+                    fontWeight = FontWeight.Bold
+                  )
                 }
               }
 
@@ -203,14 +255,22 @@ fun VoiceAssistantScreen(
                   .background(Color.White)
                   .border(
                     3.dp,
-                    if (isListening) NexusRose else Color.White.copy(alpha = 0.8f),
+                    if (isListening) NexusRose else if (isWakeArmed) NexusCyan else Color.White.copy(alpha = 0.8f),
                     CircleShape
                   )
                   .clickable {
                     if (isListening) {
                       voiceManager.stopListening()
                     } else {
-                      voiceManager.startListening()
+                      voiceManager.startListening { spoken ->
+                        isProcessing = true
+                        coroutineScope.launch {
+                          val res = llmEngine.processVoiceCommand(spoken)
+                          lastResult = res
+                          isProcessing = false
+                          voiceManager.speak(res.speechResponse)
+                        }
+                      }
                     }
                   },
                 contentAlignment = Alignment.Center
@@ -223,7 +283,37 @@ fun VoiceAssistantScreen(
                 )
               }
 
-              Spacer(modifier = Modifier.height(16.dp))
+              Spacer(modifier = Modifier.height(12.dp))
+
+              // Always-on Wake Switch Pill inside hero
+              Row(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(20.dp))
+                  .background(Color.White.copy(alpha = 0.12f))
+                  .clickable {
+                    val next = !isWakeArmed
+                    voiceManager.setWakeListeningEnabled(next)
+                    onToggleWakeService(next)
+                  }
+                  .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Icon(
+                  imageVector = if (isWakeArmed) Icons.Default.NotificationsActive else Icons.Default.Hearing,
+                  contentDescription = null,
+                  tint = if (isWakeArmed) NexusCyan else Color.White,
+                  modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = if (isWakeArmed) "Wake Listening Active ($activeWakeCount Voices)" else "Enable Hands-Free Wake ($activeWakeCount Voices)",
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  color = Color.White
+                )
+              }
+
+              Spacer(modifier = Modifier.height(14.dp))
 
               // SoundWave equalizer
               SoundWaveVisualizer(
@@ -266,10 +356,10 @@ fun VoiceAssistantScreen(
           }
         }
 
-        // Quick Voice Prompts Carousel
+        // Quick Bixby-Style Device & Assistant Command Templates
         item {
           Text(
-            text = "QUICK NLP COMMAND TEMPLATES",
+            text = "BIXBY SYSTEM & NLP COMMANDS",
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = NexusTextMuted,
@@ -278,10 +368,13 @@ fun VoiceAssistantScreen(
           Spacer(modifier = Modifier.height(8.dp))
 
           val samplePrompts = listOf(
+            "Open Settings",
+            "Open Camera",
+            "Open YouTube",
+            "Wi-Fi Settings",
+            "Set Default Assistant",
             "Schedule sprint review tomorrow at 2 PM",
             "Summarize latest meeting and extract action items",
-            "Add high priority task: Calibrate speech model",
-            "Query memory about Project Apollo latency",
             "Toggle offline mode database sync"
           )
 
@@ -342,7 +435,7 @@ fun VoiceAssistantScreen(
         item {
           NexusCard {
             Text(
-              text = "Execute Natural Language Command",
+              text = "Execute System or Natural Language Command",
               fontSize = 13.sp,
               fontWeight = FontWeight.Bold,
               color = NexusTextPrimary
@@ -351,7 +444,7 @@ fun VoiceAssistantScreen(
             OutlinedTextField(
               value = textPromptInput,
               onValueChange = { textPromptInput = it },
-              placeholder = { Text("e.g. Schedule AI sync with Sarah Chen at 4 PM", fontSize = 12.sp, color = NexusTextMuted) },
+              placeholder = { Text("e.g. Open Telegram, Wi-Fi settings, or Schedule AI sync", fontSize = 12.sp, color = NexusTextMuted) },
               modifier = Modifier.fillMaxWidth(),
               colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = NexusIndigo,
@@ -364,9 +457,10 @@ fun VoiceAssistantScreen(
                 IconButton(
                   onClick = {
                     if (textPromptInput.isNotBlank()) {
+                      val cmd = textPromptInput
                       isProcessing = true
                       coroutineScope.launch {
-                        val res = llmEngine.processVoiceCommand(textPromptInput)
+                        val res = llmEngine.processVoiceCommand(cmd)
                         lastResult = res
                         isProcessing = false
                         voiceManager.speak(res.speechResponse)
@@ -426,6 +520,255 @@ fun VoiceAssistantScreen(
                   )
                 }
               }
+            }
+          }
+        }
+      }
+    } else if (selectedSubTab == 2) {
+      // 1-TO-4 WAKE VOICES & ALL-PERMISSIONS CENTER
+      LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 90.dp, top = 8.dp)
+      ) {
+        item {
+          NexusCard(borderColor = NexusIndigo.copy(alpha = 0.45f)) {
+            Text(
+              text = "Wake-Up Voices (1 to 4 Slots)",
+              fontSize = 15.sp,
+              fontWeight = FontWeight.Bold,
+              color = NexusTextPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text = "Choose how many wake voices NeXuS Helper responds to (1 to 4 authorized voices/phrases).",
+              fontSize = 11.sp,
+              color = NexusTextSecondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              (1..4).forEach { count ->
+                val selected = activeWakeCount == count
+                Box(
+                  modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (selected) NexusIndigo else NexusSurfaceVariant)
+                    .border(
+                      1.dp,
+                      if (selected) NexusIndigoLight else NexusCardBorder,
+                      RoundedCornerShape(10.dp)
+                    )
+                    .clickable { database.setWakeVoiceCount(count) }
+                    .padding(vertical = 10.dp),
+                  contentAlignment = Alignment.Center
+                ) {
+                  Text(
+                    text = "$count ${if (count == 1) "Voice" else "Voices"}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) Color.White else NexusTextSecondary
+                  )
+                }
+              }
+            }
+          }
+        }
+
+        items(wakeProfiles.filter { it.slotIndex <= activeWakeCount }) { slot ->
+          var speakerEdit by remember(slot.slotIndex, slot.speakerName) { mutableStateOf(slot.speakerName) }
+          var phraseEdit by remember(slot.slotIndex, slot.wakePhrase) { mutableStateOf(slot.wakePhrase) }
+
+          NexusCard(borderColor = NexusCardBorder) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "Voice Slot ${slot.slotIndex}",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = NexusIndigoLight
+              )
+              Text(
+                text = slot.enrolledSampleLabel,
+                fontSize = 10.sp,
+                color = NexusEmerald,
+                fontWeight = FontWeight.SemiBold
+              )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+              value = speakerEdit,
+              onValueChange = { speakerEdit = it },
+              label = { Text("Speaker / Profile Name", fontSize = 11.sp) },
+              modifier = Modifier.fillMaxWidth(),
+              singleLine = true,
+              colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NexusIndigo,
+                unfocusedBorderColor = NexusCardBorderSubtle,
+                focusedTextColor = NexusTextPrimary,
+                unfocusedTextColor = NexusTextPrimary
+              )
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+              value = phraseEdit,
+              onValueChange = { phraseEdit = it },
+              label = { Text("Wake Phrase", fontSize = 11.sp) },
+              modifier = Modifier.fillMaxWidth(),
+              singleLine = true,
+              colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NexusIndigo,
+                unfocusedBorderColor = NexusCardBorderSubtle,
+                focusedTextColor = NexusTextPrimary,
+                unfocusedTextColor = NexusTextPrimary
+              )
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              OutlinedButton(
+                onClick = {
+                  voiceManager.startListening { heard ->
+                    val stamped = if (heard.isNotBlank()) "Enrolled (\"${heard.take(18)}\")" else "Enrolled Audio"
+                    database.updateWakeVoiceSlot(slot.slotIndex, speakerEdit, phraseEdit, stamped)
+                  }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp)
+              ) {
+                Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(14.dp), tint = NexusCyan)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Enroll Voice", fontSize = 11.sp, color = NexusCyan)
+              }
+              Button(
+                onClick = {
+                  database.updateWakeVoiceSlot(slot.slotIndex, speakerEdit, phraseEdit, null)
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = NexusIndigo, contentColor = Color.White),
+                shape = RoundedCornerShape(8.dp)
+              ) {
+                Text("Save Slot", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+        }
+
+        item {
+          NexusCard(borderColor = NexusEmerald.copy(alpha = 0.4f)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "System Permissions (Bixby Mode)",
+                  fontSize = 14.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = NexusTextPrimary
+                )
+                Text(
+                  text = "Grant mic, calls, SMS, camera, overlay & accessibility control.",
+                  fontSize = 11.sp,
+                  color = NexusTextSecondary
+                )
+              }
+              IconButton(onClick = { permissionStates = onReadPermissionStates() }) {
+                Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = NexusIndigoLight)
+              }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+              onClick = {
+                onRequestAllPermissions()
+                permissionStates = onReadPermissionStates()
+              },
+              modifier = Modifier.fillMaxWidth(),
+              colors = ButtonDefaults.buttonColors(containerColor = NexusEmerald, contentColor = Color.Black),
+              shape = RoundedCornerShape(10.dp)
+            ) {
+              Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Grant All Runtime Permissions", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              OutlinedButton(
+                onClick = { onOpenSystemSpecialSetting("assistant") },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp)
+              ) {
+                Text("Default Assistant", fontSize = 11.sp, color = NexusTextPrimary)
+              }
+              OutlinedButton(
+                onClick = { onOpenSystemSpecialSetting("accessibility") },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp)
+              ) {
+                Text("Accessibility", fontSize = 11.sp, color = NexusTextPrimary)
+              }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              OutlinedButton(
+                onClick = { onOpenSystemSpecialSetting("overlay") },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp)
+              ) {
+                Text("Screen Overlay", fontSize = 11.sp, color = NexusTextPrimary)
+              }
+              OutlinedButton(
+                onClick = { onOpenSystemSpecialSetting("write_settings") },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp)
+              ) {
+                Text("System Settings", fontSize = 11.sp, color = NexusTextPrimary)
+              }
+            }
+          }
+        }
+
+        items(permissionStates) { item ->
+          NexusCard(borderColor = if (item.granted) NexusEmerald.copy(alpha = 0.35f) else NexusAmber.copy(alpha = 0.35f)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(item.title, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = NexusTextPrimary)
+                Text(item.description, fontSize = 10.sp, color = NexusTextSecondary)
+              }
+              Text(
+                text = if (item.granted) "GRANTED" else "TAP GRANT",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (item.granted) NexusEmerald else NexusAmber,
+                modifier = Modifier.clickable {
+                  when (item.key) {
+                    "overlay", "accessibility", "write_settings" -> onOpenSystemSpecialSetting(item.key)
+                    else -> {
+                      onRequestAllPermissions()
+                      permissionStates = onReadPermissionStates()
+                    }
+                  }
+                }
+              )
             }
           }
         }

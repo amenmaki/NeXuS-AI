@@ -20,11 +20,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.nexus.data.NexusDatabase
 import com.example.nexus.data.NexusLLMEngine
+import com.example.nexus.model.PermissionStatusItem
 import com.example.nexus.service.VoiceAssistantManager
 import com.example.nexus.ui.components.NexusHeader
 import com.example.nexus.ui.components.SyncNotificationBanner
 import com.example.nexus.ui.screens.*
 import com.example.ui.theme.*
+import kotlinx.coroutines.launch
 
 enum class NexusNavTab(val title: String, val icon: ImageVector) {
   DASHBOARD("Insights", Icons.Default.Insights),
@@ -38,14 +40,40 @@ enum class NexusNavTab(val title: String, val icon: ImageVector) {
 fun NexusMainApp(
   database: NexusDatabase,
   llmEngine: NexusLLMEngine,
-  voiceManager: VoiceAssistantManager
+  voiceManager: VoiceAssistantManager,
+  startInVoiceHelper: Boolean = false,
+  onRequestAllPermissions: () -> Unit = {},
+  onToggleWakeService: (Boolean) -> Unit = {},
+  onReadPermissionStates: () -> List<PermissionStatusItem> = { emptyList() },
+  onOpenSystemSpecialSetting: (String) -> Unit = {}
 ) {
   val user by database.currentUser.collectAsState()
   val isCloudConnected by database.isCloudConnected.collectAsState()
   val isSyncing by database.isSyncing.collectAsState()
   val pendingOfflineCount by database.pendingOfflineCount.collectAsState()
+  val wakeVoiceProfiles by database.wakeVoiceProfiles.collectAsState()
+  val coroutineScope = rememberCoroutineScope()
 
-  var currentTab by remember { mutableStateOf(NexusNavTab.DASHBOARD) }
+  var currentTab by remember {
+    mutableStateOf(if (startInVoiceHelper) NexusNavTab.VOICE else NexusNavTab.DASHBOARD)
+  }
+
+  LaunchedEffect(startInVoiceHelper) {
+    if (startInVoiceHelper) {
+      currentTab = NexusNavTab.VOICE
+    }
+  }
+
+  // Keep 1-4 wake voice slots wired into VoiceAssistantManager
+  LaunchedEffect(wakeVoiceProfiles) {
+    voiceManager.configureWakeVoices(wakeVoiceProfiles) { command, matchedSlot ->
+      coroutineScope.launch {
+        val result = llmEngine.processVoiceCommand(command)
+        val prefix = if (matchedSlot != null) "${matchedSlot.speakerName}: " else ""
+        voiceManager.speak(prefix + result.speechResponse)
+      }
+    }
+  }
 
   Scaffold(
     containerColor = NexusBackground,
@@ -154,7 +182,11 @@ fun NexusMainApp(
         NexusNavTab.VOICE -> VoiceAssistantScreen(
           database = database,
           llmEngine = llmEngine,
-          voiceManager = voiceManager
+          voiceManager = voiceManager,
+          onRequestAllPermissions = onRequestAllPermissions,
+          onToggleWakeService = onToggleWakeService,
+          onReadPermissionStates = onReadPermissionStates,
+          onOpenSystemSpecialSetting = onOpenSystemSpecialSetting
         )
         NexusNavTab.SCHEDULE -> ScheduleScreen(
           database = database
