@@ -143,25 +143,40 @@ export function matchWakePhrase(
   const lower = raw.toLowerCase();
 
   const activeSlots = settings.slots.filter(s => s.slotIndex <= settings.activeVoiceCount && s.enabled);
-  for (const slot of activeSlots) {
+
+  // 1. Check specific / longest wake phrases first so Slot 1 ("Hey NeXuS") never hijacks Slots 2–4
+  const sortedSlots = [...activeSlots].sort(
+    (a, b) => b.wakePhrase.trim().length - a.wakePhrase.trim().length
+  );
+
+  for (const slot of sortedSlots) {
     const phrase = slot.wakePhrase.trim();
     if (!phrase) continue;
     const phraseLower = phrase.toLowerCase();
-    const fuzzyPhonetic = phraseLower.includes('nexus')
-      ? lower.includes(phraseLower) || lower.includes(phraseLower.replace('nexus', 'nexis')) || lower.includes('nexus')
-      : lower.includes(phraseLower);
-
-    if (fuzzyPhonetic) {
+    const phoneticVariant = phraseLower.replace(/nexus/g, 'nexis');
+    if (lower.includes(phraseLower) || (phoneticVariant !== phraseLower && lower.includes(phoneticVariant))) {
       const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const cleaned = raw
         .replace(new RegExp(escaped, 'gi'), '')
         .replace(/\bhey\s+nex(us|is)\b/gi, '')
-        .replace(/\bnex(us|is)\b/gi, '')
         .replace(/^[\s,!.:;-]+/, '')
         .trim();
       return { matchedSlot: slot, remainderCommand: cleaned };
     }
   }
+
+  // 2. Generic fallback: bare "nexus" / "nexis" only if no specific phrase matched
+  if (/\bnex(us|is)\b/i.test(raw) && activeSlots.length > 0) {
+    const fallbackSlot =
+      activeSlots.find(s => s.wakePhrase.toLowerCase().includes('nexus')) || activeSlots[0];
+    const cleaned = raw
+      .replace(/\bhey\s+nex(us|is)\b/gi, '')
+      .replace(/\bnex(us|is)\b/gi, '')
+      .replace(/^[\s,!.:;-]+/, '')
+      .trim();
+    return { matchedSlot: fallbackSlot, remainderCommand: cleaned };
+  }
+
   return { matchedSlot: null, remainderCommand: raw };
 }
 
@@ -189,6 +204,10 @@ export async function recordWakeVoiceSample(durationMs = 2000): Promise<{
   }
 
   const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
+
   const source = audioCtx.createMediaStreamSource(stream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 1024;
@@ -203,7 +222,16 @@ export async function recordWakeVoiceSample(durationMs = 2000): Promise<{
 
   try {
     await new Promise<void>(resolve => {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        resolve();
+      };
+      const safetyTimer = window.setTimeout(done, durationMs + 1000);
+
       const tick = () => {
+        if (finished) return;
         analyser.getByteFrequencyData(freqData);
         analyser.getByteTimeDomainData(timeData);
 
@@ -231,7 +259,8 @@ export async function recordWakeVoiceSample(durationMs = 2000): Promise<{
         samples += 1;
 
         if (performance.now() - start >= durationMs) {
-          resolve();
+          window.clearTimeout(safetyTimer);
+          done();
         } else {
           window.setTimeout(tick, 90);
         }

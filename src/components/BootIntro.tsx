@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Terminal, CheckCircle2, Sparkles, X, ChevronRight, Volume2, VolumeX, Smartphone } from 'lucide-react';
-import nexusLogo from '../assets/images/nexus_logo_1787223537274.jpg';
 
 interface BootIntroProps {
   onComplete?: () => void;
@@ -207,9 +206,9 @@ export const BootIntro: React.FC<BootIntroProps> = ({ onComplete }) => {
           setDisplayedLines(prev => [...prev, targetMessage]);
           setCurrentTypedText('');
           setCurrentLineIndex(prev => prev + 1);
-        }, 220);
+        }, 60);
       }
-    }, 20);
+    }, 6);
 
     return () => clearInterval(typingInterval);
   }, [currentLineIndex, deviceName]);
@@ -245,7 +244,7 @@ export const BootIntro: React.FC<BootIntroProps> = ({ onComplete }) => {
         <div className="bg-[#0f172a] px-4 py-3 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-lg overflow-hidden border border-cyan-400/40 bg-slate-900 shadow-sm">
-              <img src={nexusLogo} alt="NeXuS" className="w-full h-full object-cover" />
+              <img src="/pwa-192x192.png" alt="NeXuS" className="w-full h-full object-cover" />
             </div>
             <div>
               <div className="flex items-center gap-2">

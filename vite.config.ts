@@ -10,24 +10,29 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      injectRegister: 'auto',
+      injectRegister: null,
       devOptions: {
-        enabled: true,
+        enabled: false,
       },
       includeAssets: [
         'manifest.json',
         'apple-touch-icon.png',
-        'nexus-logo.jpg',
         'pwa-192x192.png',
         'pwa-512x512.png',
         'pwa-maskable-512x512.png',
       ],
       manifest: false,
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff2,json}'],
-        globIgnores: ['**/mediapipe-wasm/**'],
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        globIgnores: [
+          '**/mediapipe-wasm/**',
+          '**/assets/aistudio/**',
+          '**/*.pdf',
+          '**/nexus-logo.jpg',
+        ],
+        maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
         navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api/],
+        navigateFallbackDenylist: [/^\/api/, /^\/sw\.js$/],
         runtimeCaching: [
           {
             urlPattern: /^\/api\/.*$/i,
@@ -53,7 +58,7 @@ export default defineConfig({
             options: {
               cacheName: 'nexus-static-images',
               expiration: {
-                maxEntries: 60,
+                maxEntries: 40,
                 maxAgeSeconds: 60 * 60 * 24 * 30,
               },
             },
@@ -62,6 +67,20 @@ export default defineConfig({
       },
     }),
   ],
+  build: {
+    target: 'es2020',
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom'],
+          'vendor-firebase': ['firebase/app', 'firebase/auth', 'firebase/firestore'],
+          'vendor-icons': ['lucide-react'],
+          'vendor-mediapipe': ['@mediapipe/tasks-vision'],
+          'vendor-maps': ['@vis.gl/react-google-maps'],
+        },
+      },
+    },
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,

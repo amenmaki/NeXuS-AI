@@ -1573,18 +1573,40 @@ export default function AILab({
     [isOnline, canUseCloudSync, uid, updateSessions, reportFirestoreError]
   );
 
-  const handleGenerateNanoBanana = async (e?: React.FormEvent) => {
+  const extractAutoImagePrompt = (raw: string): string | null => {
+    const t = raw.trim();
+    if (!t || t.length < 4) return null;
+    const slashMatch = /^\/(?:image|img|draw|art|paint)\s+(.+)$/i.exec(t);
+    if (slashMatch?.[1]?.trim()) return slashMatch[1].trim();
+    if (/^(how|what|why|can you explain|write (?:a |the )?(?:code|script|function|python|js|html)|explain|tell me about)\b/i.test(t)) {
+      return null;
+    }
+    const naturalMatch =
+      /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:generate|create|make|draw|paint|illustrate|render|design)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|illustration|artwork|drawing|painting|portrait|wallpaper|logo|poster|icon|scene|art)\s+(?:of|about|for|showing|with|depicting)\s+(.+)$/i.exec(t) ||
+      /^(?:please\s+)?(?:draw|paint|sketch|illustrate)\s+(?:me\s+)?(?:an?\s+)?(.+)$/i.exec(t);
+    if (naturalMatch?.[1]?.trim() && naturalMatch[1].trim().length >= 3) {
+      return naturalMatch[1].trim();
+    }
+    return null;
+  };
+
+  const handleGenerateNanoBanana = async (
+    e?: React.FormEvent,
+    overridePrompt?: string,
+    forcedAttachments?: PendingAttachment[]
+  ) => {
     if (e) e.preventDefault();
     if (isTimeLocked) {
       onOpenParentalControls?.();
       return;
     }
-    const prompt = inputMessage.trim();
+    const prompt = (overridePrompt ?? inputMessage).trim();
     if (!prompt || isGeneratingImage || isLoading || !activeSession) return;
 
     setInputMessage('');
-    const currentAttachments = [...attachments];
+    const currentAttachments = forcedAttachments ?? [...attachments];
     setAttachments([]);
+    setShowStickerTray(false);
 
     const refImage = currentAttachments.find(a => a.mimeType.startsWith('image/'));
     const userMsgId = sanitizeId(`msg_u_${Date.now()}`, 'msg');
@@ -1663,22 +1685,53 @@ export default function AILab({
             referenceMimeType: refImage?.mimeType,
           };
 
-      const res = await fetch(endpoint, {
+      let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      let data = await res.json();
+      let usedFreeFallback = false;
+
+      // If a paid Nano Banana model requires a billing-enabled key, automatically fall back to Free AI Animator ($0)
+      if (!res.ok && !isFreeEngine && (res.status === 429 || /billing|quota|paid/i.test(String(data?.error || '')))) {
+        const fbEndpoint = refImage ? '/api/free/edit-image' : '/api/free/generate-image';
+        const fbPayload = refImage
+          ? {
+              editPrompt: prompt,
+              aspectRatio: nanoAspectRatio,
+              referenceImageBase64: refImage.data,
+              referenceMimeType: refImage.mimeType,
+              animationMood: 'Living Anime Motion',
+            }
+          : {
+              prompt,
+              aspectRatio: nanoAspectRatio,
+              style: '3D Cinematic Animation',
+              animationMood: 'Living Anime Motion',
+            };
+        res = await fetch(fbEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(fbPayload),
+        });
+        data = await res.json();
+        usedFreeFallback = true;
+      }
+
       if (!res.ok) {
         throw new Error(data?.error || `Image generation error (HTTP ${res.status})`);
       }
 
       const modelMsgId = sanitizeId(`msg_m_${Date.now()}`, 'msg');
-      const modelText = data.text
+      const baseCaption = data.text
         ? `${data.text}`
         : refImage
           ? `Edited artwork for: "${prompt}".`
           : `Created artwork for: "${prompt}".`;
+      const modelText = usedFreeFallback
+        ? `${baseCaption} (Generated with Free AI Animator $0)`
+        : baseCaption;
 
       const newModelMsg: ChatMessage = {
         id: modelMsgId,
@@ -2115,7 +2168,14 @@ export default function AILab({
       return;
     }
     const currentAttachments = forcedAttachments ?? [...attachments];
-    if ((!rawPrompt.trim() && currentAttachments.length === 0) || isLoading || !activeSession) return;
+    if ((!rawPrompt.trim() && currentAttachments.length === 0) || isLoading || isGeneratingImage || !activeSession) return;
+
+    // Auto-route natural-language image requests (e.g. "generate an image of...", "/image ...") directly in Omni Lab
+    const autoImgPrompt = extractAutoImagePrompt(rawPrompt);
+    if (autoImgPrompt) {
+      await handleGenerateNanoBanana(undefined, autoImgPrompt, currentAttachments);
+      return;
+    }
 
     const userText = rawPrompt.trim() || `Analyze attached file(s): ${currentAttachments.map(a => a.name).join(', ')}`;
     setInputMessage('');
@@ -2397,7 +2457,7 @@ export default function AILab({
   };
 
   return (
-    <div className="relative flex flex-col md:flex-row h-[calc(100dvh-10.25rem)] md:h-[82dvh] min-h-[480px] bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-2xl transition-colors">
+    <div className="relative flex flex-col md:flex-row h-[calc(100dvh-9.6rem-env(safe-area-inset-bottom))] md:h-[82dvh] min-h-[420px] bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-2xl transition-colors">
       {/* Mobile Sidebar Backdrop */}
       {showMobileSidebar && (
         <div
@@ -4112,122 +4172,125 @@ export default function AILab({
                     </div>
                   </div>
                 ) : (
-                  <>
-                    {/* Left Media & Creative Tools */}
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={isLoading || isGeneratingImage || attachments.length >= 3}
-                      title="Attach file or image (max 3)"
-                      aria-label="Attach file"
-                      className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 shrink-0 cursor-pointer transition-colors"
-                    >
-                      <Paperclip className="w-4 h-4" />
-                    </button>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full">
+                    {/* Tool Buttons Row (compact row below input on phones, inline left on tablet/desktop) */}
+                    <div className="order-2 sm:order-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        disabled={isLoading || isGeneratingImage || attachments.length >= 3}
+                        title="Attach file or image (max 3)"
+                        aria-label="Attach file"
+                        className="min-h-[38px] sm:min-h-0 px-2.5 sm:p-2.5 rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 shrink-0 cursor-pointer transition-colors flex items-center gap-1.5 text-xs font-semibold"
+                      >
+                        <Paperclip className="w-4 h-4" />
+                        <span className="sm:hidden">Attach</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setShowNanoBanana(prev => !prev)}
-                      disabled={isLoading || isGeneratingImage}
-                      title="Generate or edit images directly in chat"
-                      aria-label="Image create or edit mode"
-                      className={`px-2.5 py-2.5 rounded-xl border transition-all shrink-0 cursor-pointer disabled:opacity-40 flex items-center gap-1 text-xs font-semibold ${
-                        showNanoBanana
-                          ? 'bg-amber-500 text-slate-950 border-amber-400'
-                          : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-amber-600 dark:text-amber-300'
-                      }`}
-                    >
-                      <ImagePlus className="w-4 h-4" />
-                      <span className="hidden md:inline">Image</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowNanoBanana(prev => !prev)}
+                        disabled={isLoading || isGeneratingImage}
+                        title="Generate or edit images directly in chat"
+                        aria-label="Image create or edit mode"
+                        className={`min-h-[38px] sm:min-h-0 px-2.5 py-2.5 rounded-xl border transition-all shrink-0 cursor-pointer disabled:opacity-40 flex items-center gap-1.5 text-xs font-semibold ${
+                          showNanoBanana
+                            ? 'bg-amber-500 text-slate-950 border-amber-400'
+                            : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-amber-600 dark:text-amber-300'
+                        }`}
+                      >
+                        <ImagePlus className="w-4 h-4" />
+                        <span>Image</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setShowStickerTray(prev => !prev)}
-                      title="Emojis & Instant Prompt Stickers"
-                      aria-label="Emojis and quick stickers"
-                      className={`p-2.5 rounded-xl border transition-colors shrink-0 cursor-pointer ${
-                        showStickerTray
-                          ? 'bg-indigo-600 text-white border-indigo-500'
-                          : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-indigo-600 dark:text-cyan-300'
-                      }`}
-                    >
-                      <Smile className="w-4 h-4" />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowStickerTray(prev => !prev)}
+                        title="Emojis & Instant Prompt Stickers"
+                        aria-label="Emojis and quick stickers"
+                        className={`min-h-[38px] sm:min-h-0 px-2.5 sm:p-2.5 rounded-xl border transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-semibold ${
+                          showStickerTray
+                            ? 'bg-indigo-600 text-white border-indigo-500'
+                            : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-indigo-600 dark:text-cyan-300'
+                        }`}
+                      >
+                        <Smile className="w-4 h-4" />
+                        <span className="sm:hidden">Emoji</span>
+                      </button>
 
-                    {/* Customization Studio Button Inside Chat Box */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCustomizeInitialTab('rules');
-                        setShowCustomizeModal(true);
-                      }}
-                      title="Customize NeXuS rules, 12 Suggested bubbles & 40 filters"
-                      aria-label="Customize NeXuS"
-                      className={`p-2.5 rounded-xl border transition-colors shrink-0 cursor-pointer ${
-                        customRules.some(r => r.active) || selectedBubbleFrameId !== 'none' || selectedFilterId !== 'none'
-                          ? 'bg-gradient-to-tr from-indigo-600 to-purple-600 text-white border-indigo-500'
-                          : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-purple-600 dark:text-purple-300'
-                      }`}
-                    >
-                      <SlidersHorizontal className="w-4 h-4" />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomizeInitialTab('rules');
+                          setShowCustomizeModal(true);
+                        }}
+                        title="Customize NeXuS rules, 12 Suggested bubbles & 40 filters"
+                        aria-label="Customize NeXuS"
+                        className={`min-h-[38px] sm:min-h-0 px-2.5 sm:p-2.5 rounded-xl border transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-semibold ${
+                          customRules.some(r => r.active) || selectedBubbleFrameId !== 'none' || selectedFilterId !== 'none'
+                            ? 'bg-gradient-to-tr from-indigo-600 to-purple-600 text-white border-indigo-500'
+                            : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-purple-600 dark:text-purple-300'
+                        }`}
+                      >
+                        <SlidersHorizontal className="w-4 h-4" />
+                        <span className="sm:hidden">Style</span>
+                      </button>
+                    </div>
 
-                    {/* Message Input */}
-                    <input
-                      ref={inputElRef}
-                      type="text"
-                      value={inputMessage}
-                      onChange={e => setInputMessage(e.target.value)}
-                      placeholder={
-                        showNanoBanana
-                          ? attachments.some(a => a.mimeType.startsWith('image/'))
-                            ? 'Describe edits for your attached image...'
-                            : 'Describe the animated image to create...'
-                          : !isOnline
-                            ? 'Offline Mode — type to save note locally...'
-                            : 'Message, tap 😊 stickers, or tap Mic...'
-                      }
-                      className="flex-1 bg-transparent px-2.5 py-2 text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none min-w-0"
-                      disabled={isLoading || isGeneratingImage || isTranscribing}
-                      autoFocus
-                    />
+                    {/* Full-Width Input + Big Thumb-Friendly Mic & Send Buttons */}
+                    <div className="order-1 sm:order-2 flex items-center gap-1.5 flex-1 min-w-0">
+                      <input
+                        ref={inputElRef}
+                        type="text"
+                        value={inputMessage}
+                        onChange={e => setInputMessage(e.target.value)}
+                        placeholder={
+                          showNanoBanana
+                            ? attachments.some(a => a.mimeType.startsWith('image/'))
+                              ? 'Describe edits for your image...'
+                              : 'Describe the image to create...'
+                            : !isOnline
+                              ? 'Offline — save note locally...'
+                              : 'Ask anything or generate an image...'
+                        }
+                        className="flex-1 bg-transparent px-2.5 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none min-w-0"
+                        disabled={isLoading || isGeneratingImage || isTranscribing}
+                      />
 
-                    {/* Voice Note Mic Button */}
-                    <button
-                      type="button"
-                      onClick={toggleMicRecording}
-                      disabled={isLoading || isGeneratingImage || isTranscribing}
-                      title="Record voice note with live inline controls"
-                      aria-label="Voice microphone input"
-                      className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-cyan-500/15 border border-slate-200 dark:border-slate-700 text-cyan-700 dark:text-cyan-300 transition-colors flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
-                    >
-                      {isTranscribing ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <Mic className="w-4 h-4" />
-                      )}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={toggleMicRecording}
+                        disabled={isLoading || isGeneratingImage || isTranscribing}
+                        title="Record voice note with live inline controls"
+                        aria-label="Voice microphone input"
+                        className="min-w-[44px] min-h-[44px] rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-cyan-500/15 border border-slate-200 dark:border-slate-700 text-cyan-700 dark:text-cyan-300 transition-colors flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 active:scale-95"
+                      >
+                        {isTranscribing ? (
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                        ) : (
+                          <Mic className="w-5 h-5" />
+                        )}
+                      </button>
 
-                    {/* Send / Create Submit */}
-                    <button
-                      type="submit"
-                      disabled={
-                        isLoading ||
-                        isGeneratingImage ||
-                        isTranscribing ||
-                        (!inputMessage.trim() && attachments.length === 0)
-                      }
-                      className={`px-3.5 sm:px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition-all shadow-sm disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 shrink-0 cursor-pointer ${
-                        showNanoBanana
-                          ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                          : 'bg-indigo-600 hover:bg-indigo-500 text-white'
-                      }`}
-                    >
-                      {showNanoBanana ? <Wand2 className="w-4 h-4" /> : <ArrowUp className="w-4 h-4" />}
-                      <span className="hidden sm:inline">{showNanoBanana ? 'Create' : 'Send'}</span>
-                    </button>
-                  </>
+                      <button
+                        type="submit"
+                        disabled={
+                          isLoading ||
+                          isGeneratingImage ||
+                          isTranscribing ||
+                          (!inputMessage.trim() && attachments.length === 0)
+                        }
+                        className={`min-w-[46px] min-h-[44px] px-3.5 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all shadow-sm disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 shrink-0 cursor-pointer active:scale-95 ${
+                          showNanoBanana
+                            ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                            : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                        }`}
+                      >
+                        {showNanoBanana ? <Wand2 className="w-4 h-4" /> : <ArrowUp className="w-5 h-5 sm:w-4 sm:h-4" />}
+                        <span className="hidden sm:inline">{showNanoBanana ? 'Create' : 'Send'}</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
               </form>
             </div>

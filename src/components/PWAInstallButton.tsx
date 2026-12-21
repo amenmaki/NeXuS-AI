@@ -233,7 +233,7 @@ export const PWAInstallButton: React.FC = () => {
                     1
                   </span>
                   <span>
-                    Open your browser menu (<strong>&#8942;</strong>) or click the <strong>Install</strong> icon in the address bar.
+                    Tap <strong>Install</strong> on the popup banner at the top of Chrome, or click the <strong>Install NeXuS</strong> icon inside the address bar.
                   </span>
                 </li>
                 <li className="flex items-start gap-2.5">
@@ -241,7 +241,7 @@ export const PWAInstallButton: React.FC = () => {
                     2
                   </span>
                   <span>
-                    Tap <strong>Install App</strong> or <strong>Add to Home screen</strong> (after deleting an app, Chrome may require one tap in the menu or page refresh to re-enable the native dialog).
+                    On phones/tablets, you can also open the Chrome menu (<strong>&#8942;</strong>) and tap <strong>Install app</strong> / <strong>Add to Home screen</strong> to install NeXuS like a native app.
                   </span>
                 </li>
               </ol>

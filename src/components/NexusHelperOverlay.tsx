@@ -15,7 +15,10 @@ import {
   Smartphone,
   Terminal,
   PlugZap,
-  Radio
+  Radio,
+  Plus,
+  Trash2,
+  Play
 } from 'lucide-react';
 import { GEMINI_VOICES, GeminiVoiceName } from './VoiceStudioModal';
 import {
@@ -33,7 +36,7 @@ import {
   SYSTEM_CONNECTORS_UPDATED_EVENT,
 } from '../data/nexusCustomization';
 
-export type WorkspaceTabId = 'ailab' | 'live' | 'studio' | 'explore' | 'asi' | 'dev' | 'security';
+export type WorkspaceTabId = 'ailab' | 'live' | 'studio' | 'explore' | 'asi' | 'games' | 'dev' | 'security';
 export type StudioSubTabId = 'story' | 'video' | 'image' | 'voice' | 'music' | 'transcribe' | 'editor' | 'saved';
 
 interface HelperCommandLog {
@@ -67,6 +70,7 @@ export interface NexusHelperOverlayProps {
 
 const QUICK_HELPER_COMMANDS = [
   'Open ASI Interest Chat',
+  'Open Games Arcade',
   'Open Voice Generator',
   'Open Talk Live',
   'Open Video Studio',
@@ -97,7 +101,9 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [isListeningOnce, setIsListeningOnce] = useState(false);
   const [enrollingSlot, setEnrollingSlot] = useState<number | null>(null);
+  const [testingSlot, setTestingSlot] = useState<number | null>(null);
   const [enrollError, setEnrollError] = useState<string | null>(null);
+  const [enrollSuccess, setEnrollSuccess] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [lastTriggeredSlot, setLastTriggeredSlot] = useState<WakeVoiceSlot | null>(null);
   const [logs, setLogs] = useState<HelperCommandLog[]>([]);
@@ -216,8 +222,8 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
   }, [isOpen, sheetTab, refreshPermissionStates]);
 
   const speakHelperReply = useCallback(
-    async (text: string, voiceName: GeminiVoiceName) => {
-      if (!settingsRef.current.speakReplies || !text.trim()) return;
+    async (text: string, voiceName: GeminiVoiceName, forcePlay = false) => {
+      if ((!forcePlay && !settingsRef.current.speakReplies) || !text.trim()) return;
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
@@ -290,6 +296,7 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
             target === 'studio' ||
             target === 'explore' ||
             target === 'asi' ||
+            target === 'games' ||
             target === 'dev' ||
             target === 'security' ||
             target === 'ailab'
@@ -554,15 +561,18 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
 
   const handleEnrollVoiceSlot = async (slotIndex: WakeVoiceSlotIndex) => {
     setEnrollError(null);
+    setEnrollSuccess(null);
     setEnrollingSlot(slotIndex);
     try {
       const sample = await recordWakeVoiceSample(2000);
+      const targetSlot = settingsRef.current.slots.find(s => s.slotIndex === slotIndex);
       updateSettings(prev => ({
         ...prev,
         slots: prev.slots.map(s =>
           s.slotIndex === slotIndex
             ? {
                 ...s,
+                enabled: true,
                 sampleDurationMs: sample.sampleDurationMs,
                 avgPitchHz: sample.avgPitchHz,
                 energyLevel: sample.energyLevel,
@@ -571,10 +581,84 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
             : s
         ),
       }));
+      setEnrollSuccess(
+        `Voice saved for "${targetSlot?.speakerName || `Voice ${slotIndex}`}" (~${sample.avgPitchHz} Hz, energy ${sample.energyLevel}%).`
+      );
     } catch (err: any) {
-      setEnrollError(err?.message || 'Microphone permission needed to enroll voice sample.');
+      setEnrollError(
+        `${err?.message || 'Microphone permission needed to record a sample.'} You can still customize the wake phrase and reply voice below — it saves automatically.`
+      );
     } finally {
       setEnrollingSlot(null);
+    }
+  };
+
+  const handleAddVoiceSlot = () => {
+    setEnrollError(null);
+    setEnrollSuccess(null);
+    const currentCount = settingsRef.current.activeVoiceCount;
+    if (currentCount >= 4) {
+      setEnrollError('Maximum 4 wake voices reached. Remove one to add a different voice.');
+      return;
+    }
+    const nextCount = (currentCount + 1) as WakeVoiceSlotIndex;
+    updateSettings(prev => ({
+      ...prev,
+      activeVoiceCount: nextCount,
+      slots: prev.slots.map(s =>
+        s.slotIndex === nextCount
+          ? {
+              ...s,
+              enabled: true,
+              speakerName: s.speakerName.trim() || `Voice ${nextCount}`,
+              wakePhrase: s.wakePhrase.trim() || `Hey NeXuS ${nextCount}`,
+            }
+          : s
+      ),
+    }));
+    setEnrollSuccess(`Added Wake Voice Slot ${nextCount}. Edit its name, phrase, or tap Test / Record below.`);
+  };
+
+  const handleRemoveVoiceSlot = (slotIndex: WakeVoiceSlotIndex) => {
+    setEnrollError(null);
+    setEnrollSuccess(null);
+    const currentCount = settingsRef.current.activeVoiceCount;
+    if (currentCount <= 1) return;
+
+    const remaining = settingsRef.current.slots
+      .filter(s => s.slotIndex <= currentCount && s.slotIndex !== slotIndex)
+      .map(s => ({ ...s }));
+    const inactive = settingsRef.current.slots
+      .filter(s => s.slotIndex > currentCount || s.slotIndex === slotIndex)
+      .map(s => ({ ...s, enabled: false }));
+    const nextCount = (currentCount - 1) as WakeVoiceSlotIndex;
+
+    const reindexed = [...remaining, ...inactive].slice(0, 4).map((slot, idx) => ({
+      ...slot,
+      slotIndex: (idx + 1) as WakeVoiceSlotIndex,
+      enabled: idx + 1 <= nextCount,
+    }));
+
+    updateSettings(prev => ({
+      ...prev,
+      activeVoiceCount: nextCount,
+      slots: reindexed,
+    }));
+    setEnrollSuccess(`Removed Wake Slot ${slotIndex}. ${nextCount} ${nextCount === 1 ? 'voice' : 'voices'} active.`);
+  };
+
+  const handleTestVoiceSlot = async (slot: WakeVoiceSlot) => {
+    setEnrollError(null);
+    setTestingSlot(slot.slotIndex);
+    try {
+      await speakHelperReply(
+        `Hello! ${slot.speakerName || `Voice ${slot.slotIndex}`} is active with wake phrase ${slot.wakePhrase || 'Hey NeXuS'}.`,
+        slot.responseVoice,
+        true
+      );
+      setEnrollSuccess(`Previewed ${slot.responseVoice} voice for "${slot.speakerName || `Voice ${slot.slotIndex}`}".`);
+    } finally {
+      setTestingSlot(null);
     }
   };
 
@@ -643,13 +727,13 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
 
   return (
     <>
-      {/* Compact Floating Bixby-Style Launcher Orb (respects mobile viewport bounds) */}
+      {/* Compact Floating Bixby-Style Launcher Orb (desktop/tablet; phones use header & More menu to avoid blocking chat Send button) */}
       {!isOpen && (
         <button
           type="button"
           onClick={() => setIsOpen(true)}
           aria-label="Open NeXuS Bixby Helper"
-          className={`fixed bottom-4 right-4 z-40 h-12 px-4 rounded-full shadow-2xl border flex items-center gap-2.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+          className={`hidden md:flex fixed bottom-4 right-4 z-40 h-12 px-4 rounded-full shadow-2xl border items-center gap-2.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
             settings.alwaysListening
               ? 'bg-gradient-to-r from-cyan-600 to-indigo-600 border-cyan-300/60 text-white'
               : 'bg-slate-900 dark:bg-indigo-600 border-indigo-400/50 text-white hover:scale-105'
@@ -892,23 +976,38 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
 
               {sheetTab === 'voices' && (
                 <div className="space-y-4">
-                  {/* 1 to 4 Voices Segmented Selector */}
+                  {/* 1 to 4 Voices Header + Direct + Add Voice Action */}
                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-3">
-                    <div>
-                      <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                        How Many Voices Can Wake NeXuS? (1 to 4)
-                      </h3>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Configure between 1 and 4 authorized voices, custom wake phrases, and 2-second mic enrollments.
-                      </p>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                          Wake Voices ({settings.activeVoiceCount}/4 Active)
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          Add up to 4 custom voices, give each its own wake phrase, test the reply voice, and record a 2s mic sample.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleAddVoiceSlot}
+                        disabled={settings.activeVoiceCount >= 4}
+                        className="min-h-[40px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>{settings.activeVoiceCount >= 4 ? 'Max 4 Voices' : 'Add Voice'}</span>
+                      </button>
                     </div>
                     <div className="grid grid-cols-4 gap-2">
                       {([1, 2, 3, 4] as WakeVoiceSlotIndex[]).map(count => (
                         <button
                           key={count}
                           type="button"
-                          onClick={() => updateSettings(prev => ({ ...prev, activeVoiceCount: count }))}
-                          className={`min-h-[42px] rounded-xl text-xs font-extrabold border transition-all cursor-pointer tabular-nums ${
+                          onClick={() => {
+                            setEnrollError(null);
+                            updateSettings(prev => ({ ...prev, activeVoiceCount: count }));
+                            setEnrollSuccess(`${count} wake ${count === 1 ? 'voice' : 'voices'} active and saved.`);
+                          }}
+                          className={`min-h-[40px] rounded-xl text-xs font-extrabold border transition-all cursor-pointer tabular-nums ${
                             settings.activeVoiceCount === count
                               ? 'bg-indigo-600 border-indigo-400 text-white shadow'
                               : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
@@ -920,9 +1019,17 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
                     </div>
                   </div>
 
+                  {enrollSuccess && (
+                    <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs text-emerald-700 dark:text-emerald-200 flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500 mt-0.5" />
+                      <span>{enrollSuccess}</span>
+                    </div>
+                  )}
+
                   {enrollError && (
-                    <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-700 dark:text-rose-200">
-                      {enrollError}
+                    <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-500 mt-0.5" />
+                      <span>{enrollError}</span>
                     </div>
                   )}
 
@@ -935,15 +1042,28 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
                           key={slot.slotIndex}
                           className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 space-y-3"
                         >
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-extrabold text-indigo-600 dark:text-cyan-400 tabular-nums">
                               Wake Slot {slot.slotIndex}
                             </span>
-                            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                              {slot.enrolledAt
-                                ? `Enrolled · ~${slot.avgPitchHz} Hz · Energy ${slot.energyLevel}%`
-                                : 'Phrase Active (Tap Record to enroll voice)'}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                {slot.enrolledAt
+                                  ? `Enrolled · ~${slot.avgPitchHz} Hz · Energy ${slot.energyLevel}%`
+                                  : 'Saved (Tap Record to add mic print)'}
+                              </span>
+                              {settings.activeVoiceCount > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveVoiceSlot(slot.slotIndex)}
+                                  title={`Remove Wake Slot ${slot.slotIndex}`}
+                                  className="min-h-[30px] px-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-600 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Remove</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -962,6 +1082,7 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
                                     ),
                                   }))
                                 }
+                                placeholder="e.g. Alex"
                                 className="w-full min-h-[40px] bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 text-xs text-slate-900 dark:text-white"
                               />
                             </div>
@@ -980,6 +1101,7 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
                                     ),
                                   }))
                                 }
+                                placeholder="e.g. Hey NeXuS"
                                 className="w-full min-h-[40px] bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 text-xs text-slate-900 dark:text-white"
                               />
                             </div>
@@ -1010,7 +1132,25 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
                             </div>
                           </div>
 
-                          <div className="flex items-center justify-end gap-2">
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleTestVoiceSlot(slot)}
+                              disabled={testingSlot !== null}
+                              className="min-h-[40px] px-3.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                            >
+                              {testingSlot === slot.slotIndex ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Playing...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="w-3.5 h-3.5" />
+                                  <span>Test Voice</span>
+                                </>
+                              )}
+                            </button>
                             <button
                               type="button"
                               onClick={() => void handleEnrollVoiceSlot(slot.slotIndex)}
@@ -1025,7 +1165,7 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
                               ) : (
                                 <>
                                   <Mic className="w-3.5 h-3.5" />
-                                  <span>Record 2s Voice Sample</span>
+                                  <span>{slot.enrolledAt ? 'Re-record 2s Sample' : 'Record 2s Voice Sample'}</span>
                                 </>
                               )}
                             </button>

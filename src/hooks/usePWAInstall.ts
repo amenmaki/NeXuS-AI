@@ -82,8 +82,6 @@ export function usePWAInstall() {
           setIsInstalledOnDevice(true);
           setWasAppDeleted(false);
         } else {
-          // App is NOT in OS/browser installed apps list right now.
-          // If it was previously installed, mark it cleanly as deleted so Install button returns.
           setIsInstalledOnDevice(false);
           if (wasEverInstalled) {
             writeStorageFlag(EVER_INSTALLED_KEY, false);
@@ -92,7 +90,7 @@ export function usePWAInstall() {
           }
         }
       } catch {
-        // If API rejects (e.g. insecure/iframe restriction), keep current prompt/storage fallback
+        // ignore API restrictions
       }
     }
   }, []);
@@ -112,9 +110,9 @@ export function usePWAInstall() {
     };
 
     const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
+      // Do NOT call e.preventDefault() — allowing Chromium's native install banner &
+      // address-bar "Install NeXuS" popup to appear automatically like Google AI Studio.
       setDeferredPrompt(e as BeforeInstallPromptEvent);
-      // beforeinstallprompt only fires when the app is NOT currently installed
       setIsInstalledOnDevice(false);
       if (readStorageFlag(EVER_INSTALLED_KEY)) {
         writeStorageFlag(EVER_INSTALLED_KEY, false);
@@ -144,12 +142,12 @@ export function usePWAInstall() {
     window.addEventListener('pageshow', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
 
-    // Periodically re-check related installed apps while browsing on web so deleting the app is detected live
+    // Lightweight periodic re-check while visible (every 15s for low overhead)
     const pollTimer = window.setInterval(() => {
       if (!checkIsStandalone() && document.visibilityState === 'visible') {
         void checkInstalledRelatedApps();
       }
-    }, 4000);
+    }, 15000);
 
     return () => {
       displayMedia.removeEventListener('change', onDisplayChange);

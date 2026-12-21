@@ -28,7 +28,11 @@ import {
   Music,
   RefreshCw,
   FlipHorizontal2,
-  BrainCircuit
+  BrainCircuit,
+  Target,
+  SlidersHorizontal,
+  Gamepad2,
+  Monitor
 } from 'lucide-react';
 import type { StudioSubTabId, WorkspaceTabId } from './NexusHelperOverlay';
 
@@ -41,6 +45,8 @@ export type JarvisGestureState =
   | 'PINCH_GRAB'
   | 'PINCH_CLICK'
   | 'PINCH_SLIDER'
+  | 'THUMB_CLICK'
+  | 'DWELL_CLICK'
   | 'SCROLL'
   | 'OPEN_PALM'
   | 'PALM_RESET';
@@ -90,20 +96,58 @@ const HAND_CONNECTIONS: Array<[number, number]> = [
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
+const DWELL_CLICK_MS = 700;
+const INTERACTIVE_SELECTOR =
+  'button:not(:disabled), a[href], [role="button"], [role="tab"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, label[for], [data-jarvis-clickable]';
+
 async function acquireCameraWithFallback(
   preferredDeviceId: string,
   facingMode: 'user' | 'environment'
-): Promise<{ stream: MediaStream; label: string }> {
+): Promise<{ stream: MediaStream; label: string; resolution: string }> {
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
     throw new Error('Webcam API unavailable in this browser or context (HTTPS required).');
   }
 
+  // Request crisp HD resolution first, falling back gracefully on older devices
   const attempts: MediaStreamConstraints[] = [];
   if (preferredDeviceId && preferredDeviceId !== 'auto') {
-    attempts.push({ video: { deviceId: { exact: preferredDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    attempts.push({
+      video: {
+        deviceId: { exact: preferredDeviceId },
+        width: { ideal: 1920, min: 640 },
+        height: { ideal: 1080, min: 480 },
+        frameRate: { ideal: 60, min: 24 },
+      },
+      audio: false,
+    });
+    attempts.push({
+      video: {
+        deviceId: { exact: preferredDeviceId },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
     attempts.push({ video: { deviceId: { exact: preferredDeviceId } }, audio: false });
   }
-  attempts.push({ video: { facingMode, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+
+  attempts.push({
+    video: {
+      facingMode,
+      width: { ideal: 1920, min: 640 },
+      height: { ideal: 1080, min: 480 },
+      frameRate: { ideal: 60, min: 24 },
+    },
+    audio: false,
+  });
+  attempts.push({
+    video: {
+      facingMode,
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+    },
+    audio: false,
+  });
   attempts.push({ video: { facingMode }, audio: false });
   attempts.push({ video: true, audio: false });
 
@@ -111,55 +155,41 @@ async function acquireCameraWithFallback(
   for (const constraints of attempts) {
     try {
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      const trackLabel = stream.getVideoTracks()[0]?.label || 'Camera Ready';
-      return { stream, label: trackLabel };
+      const track = stream.getVideoTracks()[0];
+      const settings = track?.getSettings?.() || {};
+      const w = settings.width || 0;
+      const h = settings.height || 0;
+      const resLabel = w && h ? `${w}×${h}` : 'HD';
+      return { stream, label: track?.label || 'Camera Ready', resolution: resLabel };
     } catch (err: any) {
       lastErr = err;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         throw new Error(
-          'Camera permission blocked. Click the lock/camera icon in your browser bar to allow Camera, or open NeXuS in a full tab.'
+          'Camera permission blocked. Allow Camera access in your browser bar or open NeXuS in a full tab.'
         );
       }
       if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
-        throw new Error('Camera is currently busy in another app or tab. Close the other camera stream and retry.');
+        throw new Error('Camera is currently busy in another app or tab. Close it and retry.');
       }
-    }
-  }
-
-  if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
-    try {
-      const devs = await navigator.mediaDevices.enumerateDevices();
-      const cams = devs.filter(d => d.kind === 'videoinput' && d.deviceId);
-      for (const cam of cams) {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            video: { deviceId: { exact: cam.deviceId } },
-            audio: false,
-          });
-          return { stream, label: cam.label || 'USB/Integrated Camera' };
-        } catch (err: any) {
-          lastErr = err;
-        }
-      }
-    } catch {
-      // ignore enumeration errors
     }
   }
 
   throw new Error(
     lastErr?.message ||
-      'No accessible webcam found. Connect a camera or switch to Python OpenCV / Drag Cards mode.'
+      'No accessible camera found. Connect a camera or switch to Python OpenCV / Drag Cards mode.'
   );
 }
 
-const INTERACTIVE_SELECTOR =
-  'button:not(:disabled), a[href], [role="button"], [role="tab"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, label[for], [data-jarvis-clickable]';
+function remapCenterRange(v: number, margin = 0.13): number {
+  const scaled = (v - margin) / (1 - margin * 2);
+  return Math.max(0, Math.min(1, scaled));
+}
 
 function countExtendedFingers(lm: LandmarkPoint[]): number {
   let count = 0;
   const thumbSpan = Math.hypot(lm[4].x - lm[17].x, lm[4].y - lm[17].y);
   const thumbBase = Math.hypot(lm[3].x - lm[17].x, lm[3].y - lm[17].y);
-  if (thumbSpan > thumbBase) count += 1;
+  if (thumbSpan > thumbBase * 1.05) count += 1;
 
   const pairs: Array<[number, number]> = [
     [8, 6],
@@ -175,17 +205,17 @@ function countExtendedFingers(lm: LandmarkPoint[]): number {
 
 function getElementLabel(el: HTMLElement): string {
   const aria = el.getAttribute('aria-label')?.trim();
-  if (aria) return aria.slice(0, 28);
+  if (aria) return aria.slice(0, 26);
   const title = el.getAttribute('title')?.trim();
-  if (title) return title.slice(0, 28);
+  if (title) return title.slice(0, 26);
   if (el instanceof HTMLInputElement) {
-    return el.placeholder?.trim().slice(0, 24) || el.type.toUpperCase();
+    return el.placeholder?.trim().slice(0, 22) || el.type.toUpperCase();
   }
   if (el instanceof HTMLTextAreaElement) {
-    return el.placeholder?.trim().slice(0, 24) || 'TEXT INPUT';
+    return el.placeholder?.trim().slice(0, 22) || 'TEXT INPUT';
   }
   const txt = el.textContent?.replace(/\s+/g, ' ').trim();
-  if (txt) return txt.slice(0, 26);
+  if (txt) return txt.slice(0, 24);
   return el.tagName;
 }
 
@@ -239,13 +269,19 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
 }) => {
   const [mode, setMode] = useState<JarvisTrackingMode>('browser-cv');
   const [actionMode, setActionMode] = useState<JarvisActionMode>('smart');
+  const [isFullscreenCam, setIsFullscreenCam] = useState<boolean>(true);
   const [isCameraActive, setIsCameraActive] = useState(false);
-  const [isMinimized, setIsMinimized] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string>('Ready for full-app hand control');
+  const [isStartingCamera, setIsStartingCamera] = useState<boolean>(false);
+  const [cameraResolution, setCameraResolution] = useState<string>('HD');
+  const [statusMsg, setStatusMsg] = useState<string>('Tap Start HD Camera to begin');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [gesture, setGesture] = useState<JarvisGestureState>('OFFLINE');
   const [fps, setFps] = useState<number>(0);
-  const [pinchDist, setPinchDist] = useState<number>(1);
+  const [pinchRatio, setPinchRatio] = useState<number>(1);
+  const [dwellEnabled, setDwellEnabled] = useState<boolean>(true);
+  const [dwellProgress, setDwellProgress] = useState<number>(0);
+  const [showControlsSheet, setShowControlsSheet] = useState<boolean>(false);
+
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number; visible: boolean }>({
     x: 0,
     y: 0,
@@ -257,11 +293,11 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
   const [pythonChannel, setPythonChannel] = useState<string>('default');
   const [pythonConnected, setPythonConnected] = useState<boolean>(false);
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
+  const [copiedWinCmd, setCopiedWinCmd] = useState<boolean>(false);
   const [availableCameras, setAvailableCameras] = useState<Array<{ deviceId: string; label: string }>>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string>('auto');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [mirrorFeed, setMirrorFeed] = useState<boolean>(true);
-  const [isStartingCamera, setIsStartingCamera] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -269,8 +305,32 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
   const landmarkerRef = useRef<HandLandmarker | null>(null);
   const rafRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const autoStartAttemptedRef = useRef<boolean>(false);
+
   const mirrorFeedRef = useRef<boolean>(mirrorFeed);
   mirrorFeedRef.current = mirrorFeed;
+  const actionModeRef = useRef<JarvisActionMode>(actionMode);
+  actionModeRef.current = actionMode;
+  const dwellEnabledRef = useRef<boolean>(dwellEnabled);
+  dwellEnabledRef.current = dwellEnabled;
+
+  const smoothPosRef = useRef({ x: 0.5, y: 0.5 });
+  const grabbedIdRef = useRef<string | null>(null);
+  const grabbedHudRef = useRef<boolean>(false);
+  const grabbedSliderRef = useRef<HTMLInputElement | null>(null);
+  const wasPinchingRef = useRef<boolean>(false);
+  const pinchClickConsumedRef = useRef<boolean>(false);
+  const prevScreenRef = useRef<{ x: number; y: number } | null>(null);
+  const palmResetStartRef = useRef<number>(0);
+  const lastResetTriggerRef = useRef<number>(0);
+  const rippleTimerRef = useRef<number | null>(null);
+
+  // Dwell-to-click & quick-fist-click tracking refs
+  const dwellTargetRef = useRef<HTMLElement | null>(null);
+  const dwellStartRef = useRef<number>(0);
+  const dwellFiredForRef = useRef<HTMLElement | null>(null);
+  const lastClickTimeRef = useRef<number>(0);
+  const fistHoldStartRef = useRef<number>(0);
 
   const refreshCameraList = useCallback(async () => {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return;
@@ -287,26 +347,6 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       // ignore enumeration errors
     }
   }, []);
-
-  useEffect(() => {
-    if (isOpen) {
-      void refreshCameraList();
-    }
-  }, [isOpen, refreshCameraList]);
-
-  const actionModeRef = useRef<JarvisActionMode>(actionMode);
-  actionModeRef.current = actionMode;
-
-  const smoothPosRef = useRef({ x: 0.5, y: 0.5 });
-  const grabbedIdRef = useRef<string | null>(null);
-  const grabbedHudRef = useRef<boolean>(false);
-  const grabbedSliderRef = useRef<HTMLInputElement | null>(null);
-  const wasPinchingRef = useRef<boolean>(false);
-  const pinchClickConsumedRef = useRef<boolean>(false);
-  const prevScreenRef = useRef<{ x: number; y: number } | null>(null);
-  const palmResetStartRef = useRef<number>(0);
-  const lastResetTriggerRef = useRef<number>(0);
-  const rippleTimerRef = useRef<number | null>(null);
 
   const emitMoveChat = useCallback((msgId: string, dx: number, dy: number) => {
     window.dispatchEvent(new CustomEvent('nexus-jarvis-move-chat', { detail: { msgId, dx, dy } }));
@@ -342,8 +382,11 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
     setIsCameraActive(false);
     setCursorPos(prev => ({ ...prev, visible: false }));
     setTargetLock(null);
+    setDwellProgress(0);
     setGesture('OFFLINE');
     wasPinchingRef.current = false;
+    dwellTargetRef.current = null;
+    dwellFiredForRef.current = null;
     clearGrabState();
   }, [clearGrabState]);
 
@@ -359,29 +402,37 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
     setPythonConnected(false);
     setCursorPos(prev => ({ ...prev, visible: false }));
     setTargetLock(null);
+    setDwellProgress(0);
     wasPinchingRef.current = false;
     clearGrabState();
   }, [clearGrabState]);
 
-  useEffect(() => {
-    if (!isOpen) {
-      stopCameraPipeline();
-      stopPythonBridge();
-    }
-    return () => {
-      stopCameraPipeline();
-      stopPythonBridge();
-      if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
-    };
-  }, [isOpen, stopCameraPipeline, stopPythonBridge]);
-
   const triggerClickVisual = useCallback((x: number, y: number, label: string) => {
+    try {
+      navigator.vibrate?.(22);
+    } catch {
+      // ignore unsupported vibrate
+    }
     setClickRipple({ id: Date.now(), x, y, label });
     if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
     rippleTimerRef.current = window.setTimeout(() => {
       setClickRipple(null);
-    }, 650);
+    }, 600);
   }, []);
+
+  const performElementClick = useCallback(
+    (el: HTMLElement, x: number, y: number, label: string) => {
+      const now = performance.now();
+      if (now - lastClickTimeRef.current < 260) return;
+      lastClickTimeRef.current = now;
+      triggerClickVisual(x, y, label);
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+        el.focus();
+      }
+      el.click();
+    },
+    [triggerClickVisual]
+  );
 
   const resolveTargetAt = useCallback((x: number, y: number): {
     kind: 'hud' | 'slider' | 'chat' | 'click' | 'none';
@@ -410,7 +461,6 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       const interactiveEl = rawNode.closest(INTERACTIVE_SELECTOR) as HTMLElement | null;
       const chatCardEl = rawNode.closest('[data-jarvis-msg-id]') as HTMLElement | null;
 
-      // Move-Chats Priority Mode or Explicit Move Handle
       if (
         chatCardEl &&
         !rawNode.closest('[data-jarvis-hud-panel="true"]') &&
@@ -428,7 +478,6 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         }
       }
 
-      // Interactive control (Slider or Button/Tab/Input/Link)
       if (interactiveEl) {
         if (interactiveEl instanceof HTMLInputElement && interactiveEl.type === 'range') {
           const r = interactiveEl.getBoundingClientRect();
@@ -463,7 +512,6 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         };
       }
 
-      // Smart Auto: clicking non-button body of a chat card grabs & moves the chat card
       if (chatCardEl && currentActionMode !== 'control') {
         const r = chatCardEl.getBoundingClientRect();
         const msgId = chatCardEl.dataset?.jarvisMsgId || null;
@@ -481,76 +529,57 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
     return { kind: 'none', element: null, msgId: null, box: null };
   }, []);
 
-  const drawOverlayCanvas = useCallback(
-    (
-      landmarks: LandmarkPoint[] | null,
-      activeGesture: JarvisGestureState,
-      mirroredCoords: boolean,
-      videoEl?: HTMLVideoElement | null
-    ) => {
+  // Transparent hand-skeleton-only canvas overlay (native HD <video> renders underneath with zero frame copy!)
+  const drawSkeletonOverlay = useCallback(
+    (landmarks: LandmarkPoint[] | null, activeGesture: JarvisGestureState, mirroredCoords: boolean) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const targetW = Math.max(2, Math.round(rect.width));
+      const targetH = Math.max(2, Math.round(rect.height));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-
-      const w = canvas.width;
-      const h = canvas.height;
-      ctx.clearRect(0, 0, w, h);
-
-      if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-        ctx.save();
-        if (mirroredCoords) {
-          ctx.translate(w, 0);
-          ctx.scale(-1, 1);
-        }
-        ctx.drawImage(videoEl, 0, 0, w, h);
-        ctx.restore();
-        ctx.fillStyle = 'rgba(4, 10, 22, 0.24)';
-        ctx.fillRect(0, 0, w, h);
-      } else {
-        ctx.fillStyle = '#060c1a';
-        ctx.fillRect(0, 0, w, h);
-        ctx.strokeStyle = 'rgba(34, 211, 238, 0.14)';
-        for (let gx = 24; gx < w; gx += 28) {
-          ctx.beginPath();
-          ctx.moveTo(gx, 0);
-          ctx.lineTo(gx, h);
-          ctx.stroke();
-        }
-        for (let gy = 24; gy < h; gy += 28) {
-          ctx.beginPath();
-          ctx.moveTo(0, gy);
-          ctx.lineTo(w, gy);
-          ctx.stroke();
-        }
-      }
+      ctx.clearRect(0, 0, targetW, targetH);
 
       if (!landmarks || landmarks.length < 21) return;
 
-      const mapX = (nx: number) => (mirroredCoords ? (1 - nx) * w : nx * w);
-      const mapY = (ny: number) => ny * h;
+      const mapX = (nx: number) => (mirroredCoords ? (1 - nx) * targetW : nx * targetW);
+      const mapY = (ny: number) => ny * targetH;
 
-      const strokeColor =
-        activeGesture === 'PINCH_GRAB' || activeGesture === 'PINCH_CLICK' || activeGesture === 'PINCH_SLIDER'
-          ? '#f59e0b'
-          : activeGesture === 'PALM_RESET'
-            ? '#10b981'
-            : '#22d3ee';
+      const isAction =
+        activeGesture === 'PINCH_GRAB' ||
+        activeGesture === 'PINCH_CLICK' ||
+        activeGesture === 'PINCH_SLIDER' ||
+        activeGesture === 'THUMB_CLICK' ||
+        activeGesture === 'DWELL_CLICK';
 
+      const strokeColor = isAction
+        ? '#f59e0b'
+        : activeGesture === 'PALM_RESET'
+          ? '#10b981'
+          : '#22d3ee';
+
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = Math.max(2.5, Math.min(4, targetW / 320));
+      ctx.beginPath();
       for (const [a, b] of HAND_CONNECTIONS) {
-        ctx.beginPath();
         ctx.moveTo(mapX(landmarks[a].x), mapY(landmarks[a].y));
         ctx.lineTo(mapX(landmarks[b].x), mapY(landmarks[b].y));
-        ctx.stroke();
       }
+      ctx.stroke();
 
       for (let i = 0; i < landmarks.length; i++) {
         const px = mapX(landmarks[i].x);
         const py = mapY(landmarks[i].y);
         ctx.beginPath();
-        ctx.arc(px, py, i === 4 || i === 8 ? 5 : 2.5, 0, Math.PI * 2);
+        ctx.arc(px, py, i === 4 || i === 8 ? 6 : 3, 0, Math.PI * 2);
         ctx.fillStyle = i === 4 || i === 8 ? '#fbbf24' : '#f8fafc';
         ctx.fill();
       }
@@ -558,9 +587,9 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       const tipX = mapX(landmarks[8].x);
       const tipY = mapY(landmarks[8].y);
       ctx.beginPath();
-      ctx.arc(tipX, tipY, 14, 0, Math.PI * 2);
+      ctx.arc(tipX, tipY, 18, 0, Math.PI * 2);
       ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.5;
       ctx.stroke();
     },
     []
@@ -579,47 +608,80 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       if (!landmarks && !overrideNorm) {
         setGesture('SCANNING');
         setCursorPos(prev => ({ ...prev, visible: false }));
+        window.dispatchEvent(
+          new CustomEvent('nexus-jarvis-cursor', {
+            detail: { x: 0, y: 0, normX: 0.5, visible: false, gesture: 'SCANNING' },
+          })
+        );
         setTargetLock(null);
+        setDwellProgress(0);
         palmResetStartRef.current = 0;
+        fistHoldStartRef.current = 0;
         wasPinchingRef.current = false;
+        dwellTargetRef.current = null;
+        dwellFiredForRef.current = null;
         clearGrabState();
         return;
       }
 
+      const now = performance.now();
       let normX = 0.5;
       let normY = 0.5;
       let isPinching = false;
-      let pDist = 1;
+      let ratio = 1;
+      let isFistClick = false;
       let nextGesture: JarvisGestureState = 'HOVER';
 
       if (overrideNorm) {
         normX = overrideNorm.x;
         normY = overrideNorm.y;
         isPinching = overrideNorm.pinch;
-        pDist = overrideNorm.pinchDist;
+        ratio = overrideNorm.pinchDist;
         nextGesture = overrideGesture || (isPinching ? 'PINCH_GRAB' : 'HOVER');
       } else if (landmarks && landmarks.length >= 21) {
+        const wrist = landmarks[0];
+        const midMcp = landmarks[9];
         const idx = landmarks[8];
         const thm = landmarks[4];
         const mid = landmarks[12];
-        pDist = Math.hypot(idx.x - thm.x, idx.y - thm.y);
-        isPinching = pDist < 0.055;
 
-        const rawX = isPinching ? (idx.x + thm.x) * 0.5 : idx.x;
-        const rawY = isPinching ? (idx.y + thm.y) * 0.5 : idx.y;
-        normX = mirroredCoords ? 1 - rawX : rawX;
-        normY = rawY;
+        // Normalize pinch distance by hand palm size so easy pinch works near OR far!
+        const palmSize = Math.max(0.06, Math.hypot(wrist.x - midMcp.x, wrist.y - midMcp.y));
+        const rawDist = Math.hypot(idx.x - thm.x, idx.y - thm.y);
+        ratio = rawDist / palmSize;
+        isPinching = ratio < 0.44;
+
+        // Remap central 74% of camera frame to full screen so one hand easily reaches every edge
+        const aimX = isPinching ? (idx.x + thm.x) * 0.5 : idx.x;
+        const aimY = isPinching ? (idx.y + thm.y) * 0.5 : idx.y;
+        normX = remapCenterRange(mirroredCoords ? 1 - aimX : aimX, 0.13);
+        normY = remapCenterRange(aimY, 0.13);
 
         const extended = countExtendedFingers(landmarks);
-        const now = performance.now();
+
+        // Quick Closed Fist OR Thumb-Tap click (super easy alternative to pinching)
+        const onlyThumbUp =
+          extended === 1 &&
+          Math.hypot(thm.x - landmarks[17].x, thm.y - landmarks[17].y) >
+            Math.hypot(landmarks[3].x - landmarks[17].x, landmarks[3].y - landmarks[17].y) * 1.15;
 
         if (isPinching) {
           nextGesture = 'PINCH_GRAB';
           palmResetStartRef.current = 0;
+          fistHoldStartRef.current = 0;
+        } else if (extended === 0 || onlyThumbUp) {
+          if (fistHoldStartRef.current === 0) fistHoldStartRef.current = now;
+          if (now - fistHoldStartRef.current > 240) {
+            isFistClick = true;
+            nextGesture = 'THUMB_CLICK';
+          }
+          palmResetStartRef.current = 0;
         } else if (extended === 2 && idx.y < landmarks[6].y && mid.y < landmarks[10].y) {
           nextGesture = 'SCROLL';
           palmResetStartRef.current = 0;
+          fistHoldStartRef.current = 0;
         } else if (extended === 5) {
+          fistHoldStartRef.current = 0;
           if (palmResetStartRef.current === 0) palmResetStartRef.current = now;
           if (now - palmResetStartRef.current > 1100) {
             nextGesture = 'PALM_RESET';
@@ -633,32 +695,49 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         } else {
           nextGesture = 'HOVER';
           palmResetStartRef.current = 0;
+          fistHoldStartRef.current = 0;
         }
       }
 
-      smoothPosRef.current.x += 0.36 * (Math.max(0, Math.min(1, normX)) - smoothPosRef.current.x);
-      smoothPosRef.current.y += 0.36 * (Math.max(0, Math.min(1, normY)) - smoothPosRef.current.y);
+      // Adaptive smoothing: steady when aiming precisely, ultra-snappy on quick sweeps
+      const targetX = Math.max(0, Math.min(1, normX));
+      const targetY = Math.max(0, Math.min(1, normY));
+      const moveDelta = Math.hypot(targetX - smoothPosRef.current.x, targetY - smoothPosRef.current.y);
+      const alpha = moveDelta > 0.08 ? 0.62 : 0.36;
+      smoothPosRef.current.x += alpha * (targetX - smoothPosRef.current.x);
+      smoothPosRef.current.y += alpha * (targetY - smoothPosRef.current.y);
 
       const screenX = Math.max(2, Math.min(window.innerWidth - 2, smoothPosRef.current.x * window.innerWidth));
       const screenY = Math.max(2, Math.min(window.innerHeight - 2, smoothPosRef.current.y * window.innerHeight));
 
-      setPinchDist(pDist);
+      setPinchRatio(ratio);
       setCursorPos({ x: screenX, y: screenY, visible: true });
+      window.dispatchEvent(
+        new CustomEvent('nexus-jarvis-cursor', {
+          detail: {
+            x: screenX,
+            y: screenY,
+            normX: smoothPosRef.current.x,
+            visible: true,
+            gesture: nextGesture,
+            pinching: isPinching,
+          },
+        })
+      );
 
       if (nextGesture === 'PALM_RESET' && overrideGesture === 'PALM_RESET') {
-        const now = performance.now();
         if (now - lastResetTriggerRef.current > 2000) {
           lastResetTriggerRef.current = now;
           onResetChats();
         }
       }
 
-      // App-wide Two-Finger Scroll over whichever scrollable container is under cursor
+      // Two-Finger Scroll over whichever scrollable container is under cursor
       if (nextGesture === 'SCROLL') {
         const deltaFromCenter = smoothPosRef.current.y - 0.5;
         if (Math.abs(deltaFromCenter) > 0.08) {
           const scrollTarget = findScrollableAt(screenX, screenY);
-          const scrollPx = deltaFromCenter * 42;
+          const scrollPx = deltaFromCenter * 48;
           if (scrollTarget) {
             scrollTarget.scrollBy({ top: scrollPx, behavior: 'auto' });
           } else {
@@ -670,6 +749,43 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       const hoveredTarget = resolveTargetAt(screenX, screenY);
       setTargetLock(hoveredTarget.box);
 
+      // 1. One-Hand Auto-Dwell Click (hold finger over any button for 0.7s -> automatic click!)
+      if (
+        dwellEnabledRef.current &&
+        !isPinching &&
+        !isFistClick &&
+        hoveredTarget.kind === 'click' &&
+        hoveredTarget.element &&
+        nextGesture !== 'SCROLL'
+      ) {
+        if (dwellTargetRef.current !== hoveredTarget.element) {
+          dwellTargetRef.current = hoveredTarget.element;
+          dwellStartRef.current = now;
+          dwellFiredForRef.current = null;
+          setDwellProgress(0);
+        } else if (dwellFiredForRef.current !== hoveredTarget.element) {
+          const pct = Math.min(1, (now - dwellStartRef.current) / DWELL_CLICK_MS);
+          setDwellProgress(pct);
+          if (pct >= 1) {
+            dwellFiredForRef.current = hoveredTarget.element;
+            setDwellProgress(0);
+            nextGesture = 'DWELL_CLICK';
+            performElementClick(hoveredTarget.element, screenX, screenY, hoveredTarget.box?.label || 'OPEN');
+          }
+        }
+      } else {
+        dwellTargetRef.current = null;
+        dwellFiredForRef.current = null;
+        setDwellProgress(0);
+      }
+
+      // 2. Thumb-Up / Quick Fist Click
+      if (isFistClick && hoveredTarget.kind === 'click' && hoveredTarget.element) {
+        fistHoldStartRef.current = now + 900; // cooldown so one fist = one click
+        performElementClick(hoveredTarget.element, screenX, screenY, hoveredTarget.box?.label || 'CLICK');
+      }
+
+      // 3. Easy Pinch Click / Drag
       const pinchJustStarted = isPinching && !wasPinchingRef.current;
 
       if (isPinching) {
@@ -690,13 +806,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
           } else if (hoveredTarget.kind === 'click' && hoveredTarget.element && !pinchClickConsumedRef.current) {
             pinchClickConsumedRef.current = true;
             nextGesture = 'PINCH_CLICK';
-            const el = hoveredTarget.element;
-            const label = hoveredTarget.box?.label || 'ACTIVATE';
-            triggerClickVisual(screenX, screenY, label);
-            if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-              el.focus();
-            }
-            el.click();
+            performElementClick(hoveredTarget.element, screenX, screenY, hoveredTarget.box?.label || 'CLICK');
           }
         } else if (prevScreenRef.current) {
           const dx = screenX - prevScreenRef.current.x;
@@ -728,157 +838,160 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       wasPinchingRef.current = isPinching;
       setGesture(nextGesture);
     },
-    [clearGrabState, emitGrabChange, emitMoveChat, onResetChats, resolveTargetAt, triggerClickVisual]
+    [clearGrabState, emitGrabChange, emitMoveChat, onResetChats, performElementClick, resolveTargetAt]
   );
 
-  const startBrowserCamera = useCallback(async (overrideDeviceId?: string, overrideFacing?: 'user' | 'environment') => {
-    stopPythonBridge();
-    stopCameraPipeline();
-    setErrorMsg(null);
-    setIsStartingCamera(true);
-    setStatusMsg('Requesting webcam permission...');
+  const startBrowserCamera = useCallback(
+    async (overrideDeviceId?: string, overrideFacing?: 'user' | 'environment') => {
+      stopPythonBridge();
+      stopCameraPipeline();
+      setErrorMsg(null);
+      setIsStartingCamera(true);
+      setStatusMsg('Opening HD camera...');
 
-    const targetDevId = overrideDeviceId ?? selectedCameraId;
-    const targetFacing = overrideFacing ?? facingMode;
+      const targetDevId = overrideDeviceId ?? selectedCameraId;
+      const targetFacing = overrideFacing ?? facingMode;
 
-    try {
-      // Step 1: Acquire webcam immediately on user click so gesture activation never expires
-      const { stream, label } = await acquireCameraWithFallback(targetDevId, targetFacing);
-      streamRef.current = stream;
-      void refreshCameraList();
+      try {
+        const { stream, label, resolution } = await acquireCameraWithFallback(targetDevId, targetFacing);
+        streamRef.current = stream;
+        setCameraResolution(resolution);
+        void refreshCameraList();
 
-      const videoEl = videoRef.current;
-      if (!videoEl) {
-        throw new Error('Video element unavailable. Keep NeXuLa HUD open and retry.');
-      }
+        const videoEl = videoRef.current;
+        if (!videoEl) {
+          throw new Error('Video element unavailable. Keep NeXuLa Camera open and retry.');
+        }
 
-      videoEl.srcObject = stream;
-      await videoEl.play().catch(() => {});
+        videoEl.srcObject = stream;
+        await videoEl.play().catch(() => {});
 
-      // Ensure dimensions are populated on tablets/mobile before inference
-      if (videoEl.readyState < 2 || videoEl.videoWidth === 0) {
-        await new Promise<void>(resolve => {
-          const timer = window.setTimeout(resolve, 1800);
-          const onReady = () => {
-            window.clearTimeout(timer);
-            videoEl.removeEventListener('loadeddata', onReady);
-            videoEl.removeEventListener('canplay', onReady);
-            resolve();
-          };
-          videoEl.addEventListener('loadeddata', onReady);
-          videoEl.addEventListener('canplay', onReady);
-        });
-      }
+        if (videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+          await new Promise<void>(resolve => {
+            const timer = window.setTimeout(resolve, 1600);
+            const onReady = () => {
+              window.clearTimeout(timer);
+              videoEl.removeEventListener('loadeddata', onReady);
+              videoEl.removeEventListener('canplay', onReady);
+              resolve();
+            };
+            videoEl.addEventListener('loadeddata', onReady);
+            videoEl.addEventListener('canplay', onReady);
+          });
+        }
 
-      setIsCameraActive(true);
-      setIsStartingCamera(false);
-      setGesture('SCANNING');
-      setStatusMsg(landmarkerRef.current ? `${label.slice(0, 20)} · Online` : 'Camera live · Loading AI Hand Model...');
+        setIsCameraActive(true);
+        setIsStartingCamera(false);
+        setGesture('SCANNING');
+        setStatusMsg(
+          landmarkerRef.current
+            ? `${resolution} Live · ${label.slice(0, 18)}`
+            : `${resolution} Live · Loading hand AI...`
+        );
 
-      // Step 2: Start live video canvas preview loop immediately while MediaPipe initializes
-      let lastTick = performance.now();
-      let lastDetectTs = 0;
+        let lastTick = performance.now();
+        let lastDetectTs = 0;
 
-      const detectLoop = () => {
-        const vEl = videoRef.current;
-        if (!vEl || !streamRef.current) return;
+        const detectLoop = () => {
+          const vEl = videoRef.current;
+          if (!vEl || !streamRef.current) return;
 
-        const now = performance.now();
-        if (vEl.readyState >= 2 && vEl.videoWidth > 0 && vEl.videoHeight > 0) {
-          const dt = Math.max(1, now - lastTick);
-          lastTick = now;
+          const now = performance.now();
+          if (vEl.readyState >= 2 && vEl.videoWidth > 0 && vEl.videoHeight > 0) {
+            const dt = Math.max(1, now - lastTick);
+            lastTick = now;
 
-          const lm = landmarkerRef.current;
-          const isMirrored = mirrorFeedRef.current;
-          let firstHand: LandmarkPoint[] | null = null;
+            const lm = landmarkerRef.current;
+            const isMirrored = mirrorFeedRef.current;
+            let firstHand: LandmarkPoint[] | null = null;
 
-          if (lm) {
-            try {
-              const monoTs = Math.max(lastDetectTs + 1, Math.floor(now));
-              lastDetectTs = monoTs;
-              const results = lm.detectForVideo(vEl, monoTs);
-              firstHand = results.landmarks?.[0] || null;
-              processHandObservation(firstHand, isMirrored, 1000 / dt);
-            } catch {
-              // Skip transient frame inference error while continuing live video
+            if (lm) {
+              try {
+                const monoTs = Math.max(lastDetectTs + 1, Math.floor(now));
+                lastDetectTs = monoTs;
+                const results = lm.detectForVideo(vEl, monoTs);
+                firstHand = results.landmarks?.[0] || null;
+                processHandObservation(firstHand, isMirrored, 1000 / dt);
+              } catch {
+                // ignore transient frame errors
+              }
+            } else {
+              setFps(Math.round(1000 / dt));
             }
-          } else {
-            setFps(Math.round(1000 / dt));
+
+            const drawState: JarvisGestureState = grabbedIdRef.current
+              ? 'PINCH_GRAB'
+              : pinchClickConsumedRef.current
+                ? 'PINCH_CLICK'
+                : firstHand
+                  ? 'HOVER'
+                  : 'SCANNING';
+            drawSkeletonOverlay(firstHand, drawState, isMirrored);
           }
 
-          const drawState: JarvisGestureState = grabbedIdRef.current
-            ? 'PINCH_GRAB'
-            : pinchClickConsumedRef.current
-              ? 'PINCH_CLICK'
-              : firstHand
-                ? 'HOVER'
-                : 'SCANNING';
-          drawOverlayCanvas(firstHand, drawState, isMirrored, vEl);
-        }
+          rafRef.current = requestAnimationFrame(detectLoop);
+        };
 
         rafRef.current = requestAnimationFrame(detectLoop);
-      };
 
-      rafRef.current = requestAnimationFrame(detectLoop);
+        if (!landmarkerRef.current && streamRef.current) {
+          try {
+            const vision = await FilesetResolver.forVisionTasks('/mediapipe-wasm');
+            const modelUrls = ['/api/hand-landmarker-model', HAND_MODEL_URL];
+            let created: HandLandmarker | null = null;
 
-      // Step 3: Load MediaPipe WASM + HandLandmarker model (same-origin cached endpoint with CDN fallback)
-      if (!landmarkerRef.current && streamRef.current) {
-        try {
-          const vision = await FilesetResolver.forVisionTasks('/mediapipe-wasm');
-          const modelUrls = ['/api/hand-landmarker-model', HAND_MODEL_URL];
-          let created: HandLandmarker | null = null;
-
-          for (const modelUrl of modelUrls) {
-            if (created) break;
-            for (const delegate of ['GPU', 'CPU'] as const) {
-              try {
-                created = await HandLandmarker.createFromOptions(vision, {
-                  baseOptions: { modelAssetPath: modelUrl, delegate },
-                  runningMode: 'VIDEO',
-                  numHands: 1,
-                });
-                break;
-              } catch {
-                // try next delegate / model source
+            for (const modelUrl of modelUrls) {
+              if (created) break;
+              for (const delegate of ['GPU', 'CPU'] as const) {
+                try {
+                  created = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: { modelAssetPath: modelUrl, delegate },
+                    runningMode: 'VIDEO',
+                    numHands: 1,
+                  });
+                  break;
+                } catch {
+                  // try fallback
+                }
               }
             }
-          }
 
-          if (!created) {
-            throw new Error('Could not load MediaPipe Hand Landmarker model.');
-          }
-          landmarkerRef.current = created;
-          if (streamRef.current) {
-            setStatusMsg('NeXuLa App-Wide Hand Control Online');
-          }
-        } catch (modelErr: any) {
-          if (streamRef.current) {
-            setErrorMsg(
-              modelErr?.message ||
-                'Camera stream is active, but MediaPipe hand tracking model failed to initialize.'
-            );
-            setStatusMsg('Camera live (Hand AI error)');
+            if (!created) {
+              throw new Error('Could not initialize hand tracking model.');
+            }
+            landmarkerRef.current = created;
+            if (streamRef.current) {
+              setStatusMsg(`${resolution} HD · Hand Control Ready`);
+            }
+          } catch (modelErr: any) {
+            if (streamRef.current) {
+              setErrorMsg(
+                modelErr?.message || 'Camera is live, but hand tracking model failed to load.'
+              );
+              setStatusMsg(`${resolution} HD (Hand AI error)`);
+            }
           }
         }
+      } catch (err: any) {
+        setIsStartingCamera(false);
+        stopCameraPipeline();
+        setErrorMsg(
+          err?.message ||
+            'Could not access camera. Try Python OpenCV or Drag Cards mode.'
+        );
+        setStatusMsg('Camera standby');
       }
-    } catch (err: any) {
-      setIsStartingCamera(false);
-      stopCameraPipeline();
-      setErrorMsg(
-        err?.message ||
-          'Could not access webcam. Switch to Drag Cards or use the Python OpenCV bridge.'
-      );
-      setStatusMsg('Camera standby');
-    }
-  }, [
-    drawOverlayCanvas,
-    facingMode,
-    processHandObservation,
-    refreshCameraList,
-    selectedCameraId,
-    stopCameraPipeline,
-    stopPythonBridge,
-  ]);
+    },
+    [
+      drawSkeletonOverlay,
+      facingMode,
+      processHandObservation,
+      refreshCameraList,
+      selectedCameraId,
+      stopCameraPipeline,
+      stopPythonBridge,
+    ]
+  );
 
   const connectPythonBridge = useCallback(() => {
     stopCameraPipeline();
@@ -887,7 +1000,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
 
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${wsProto}//${window.location.host}/api/jarvis-ws?role=web&channel=${encodeURIComponent(pythonChannel || 'default')}`;
-    setStatusMsg('Listening for Python OpenCV script...');
+    setStatusMsg('Listening for Python OpenCV...');
 
     const ws = new WebSocket(url);
     wsRef.current = ws;
@@ -904,7 +1017,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         if (msg.type === 'hand_frame') {
           if (msg.gesture === 'NONE') {
             processHandObservation(null, false, Number(msg.fps || 30));
-            drawOverlayCanvas(null, 'SCANNING', false, null);
+            drawSkeletonOverlay(null, 'SCANNING', false);
           } else {
             const lms = Array.isArray(msg.landmarks) ? (msg.landmarks as LandmarkPoint[]) : null;
             const incGesture = (msg.gesture as JarvisGestureState) || 'HOVER';
@@ -914,7 +1027,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
               pinch: Boolean(msg.pinch),
               pinchDist: Number(msg.pinchDist ?? 1),
             });
-            drawOverlayCanvas(lms, incGesture, false, null);
+            drawSkeletonOverlay(lms, incGesture, false);
           }
         }
       } catch {
@@ -929,7 +1042,33 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
     ws.onclose = () => {
       setPythonConnected(false);
     };
-  }, [drawOverlayCanvas, processHandObservation, pythonChannel, stopCameraPipeline, stopPythonBridge]);
+  }, [drawSkeletonOverlay, processHandObservation, pythonChannel, stopCameraPipeline, stopPythonBridge]);
+
+  // Auto-open fullscreen camera immediately when user clicks "NeXuLa Hand"
+  useEffect(() => {
+    if (isOpen) {
+      void refreshCameraList();
+      if (mode === 'browser-cv' && !autoStartAttemptedRef.current && !isCameraActive && !isStartingCamera) {
+        autoStartAttemptedRef.current = true;
+        void startBrowserCamera();
+      }
+    } else {
+      autoStartAttemptedRef.current = false;
+      stopCameraPipeline();
+      stopPythonBridge();
+    }
+    return () => {
+      if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      stopCameraPipeline();
+      stopPythonBridge();
+    };
+  }, [stopCameraPipeline, stopPythonBridge]);
 
   if (!isOpen) return null;
 
@@ -937,569 +1076,688 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
     window.location.protocol === 'https:' ? 'wss' : 'ws'
   }://${window.location.host}/api/jarvis-ws --channel ${pythonChannel || 'default'}`;
 
-  const isPinchActive =
-    gesture === 'PINCH_GRAB' || gesture === 'PINCH_CLICK' || gesture === 'PINCH_SLIDER';
+  const windowsRunCmd = `pip install opencv-python mediapipe pyautogui && python nexus_nexula_windows.py`;
+
+  const isActionActive =
+    gesture === 'PINCH_GRAB' ||
+    gesture === 'PINCH_CLICK' ||
+    gesture === 'PINCH_SLIDER' ||
+    gesture === 'THUMB_CLICK' ||
+    gesture === 'DWELL_CLICK';
+
+  const handleFeatureLaunch = (tab: WorkspaceTabId, studioSubTab?: StudioSubTabId) => {
+    onNavigateTab(tab, studioSubTab);
+    // Drop into compact mini-HUD so user immediately sees the chosen NeXuS feature while keeping hand cursor active
+    if (isFullscreenCam) {
+      setIsFullscreenCam(false);
+    }
+  };
+
+  const featureButtons: Array<{
+    id: string;
+    label: string;
+    icon: React.ReactNode;
+    active: boolean;
+    onClick: () => void;
+    tone: string;
+  }> = [
+    {
+      id: 'ailab',
+      label: 'Omni Lab',
+      icon: <Sparkles className="w-5 h-5 text-cyan-300" />,
+      active: activeTab === 'ailab',
+      onClick: () => handleFeatureLaunch('ailab'),
+      tone: 'bg-indigo-600/70 border-indigo-300',
+    },
+    {
+      id: 'live',
+      label: 'Talk Live',
+      icon: <AudioLines className="w-5 h-5 text-cyan-200" />,
+      active: activeTab === 'live',
+      onClick: () => handleFeatureLaunch('live'),
+      tone: 'bg-cyan-600/70 border-cyan-300',
+    },
+    {
+      id: 'voice',
+      label: 'Voice Gen',
+      icon: <Mic className="w-5 h-5 text-purple-200" />,
+      active: false,
+      onClick: () => handleFeatureLaunch('studio', 'voice'),
+      tone: 'bg-purple-600/70 border-purple-300',
+    },
+    {
+      id: 'video',
+      label: 'Media',
+      icon: <Clapperboard className="w-5 h-5 text-purple-200" />,
+      active: activeTab === 'studio',
+      onClick: () => handleFeatureLaunch('studio', 'video'),
+      tone: 'bg-purple-600/70 border-purple-300',
+    },
+    {
+      id: 'music',
+      label: 'Music',
+      icon: <Music className="w-5 h-5 text-fuchsia-200" />,
+      active: false,
+      onClick: () => handleFeatureLaunch('studio', 'music'),
+      tone: 'bg-fuchsia-600/70 border-fuchsia-300',
+    },
+    {
+      id: 'explore',
+      label: 'Maps/AI',
+      icon: <Compass className="w-5 h-5 text-teal-200" />,
+      active: activeTab === 'explore',
+      onClick: () => handleFeatureLaunch('explore'),
+      tone: 'bg-teal-600/70 border-teal-300',
+    },
+    {
+      id: 'asi',
+      label: 'ASI Chat',
+      icon: <BrainCircuit className="w-5 h-5 text-fuchsia-200" />,
+      active: activeTab === 'asi',
+      onClick: () => handleFeatureLaunch('asi'),
+      tone: 'bg-violet-600/70 border-violet-300',
+    },
+    {
+      id: 'games',
+      label: 'Games',
+      icon: <Gamepad2 className="w-5 h-5 text-amber-200" />,
+      active: activeTab === 'games',
+      onClick: () => handleFeatureLaunch('games'),
+      tone: 'bg-amber-600/75 border-amber-300',
+    },
+    {
+      id: 'dev',
+      label: 'Dev/APK',
+      icon: <Terminal className="w-5 h-5 text-emerald-200" />,
+      active: activeTab === 'dev',
+      onClick: () => handleFeatureLaunch('dev'),
+      tone: 'bg-emerald-600/70 border-emerald-300',
+    },
+    {
+      id: 'security',
+      label: 'Security',
+      icon: <Shield className="w-5 h-5 text-emerald-200" />,
+      active: activeTab === 'security',
+      onClick: () => handleFeatureLaunch('security'),
+      tone: 'bg-indigo-600/70 border-indigo-300',
+    },
+    {
+      id: 'helper',
+      label: 'Helper',
+      icon: <Bot className="w-5 h-5 text-cyan-200" />,
+      active: false,
+      onClick: () => {
+        onOpenHelper();
+        if (isFullscreenCam) setIsFullscreenCam(false);
+      },
+      tone: 'bg-cyan-600/70 border-cyan-300',
+    },
+    {
+      id: 'theme',
+      label: themeMode === 'dark' ? 'Light' : 'Dark',
+      icon: themeMode === 'dark' ? <Sun className="w-5 h-5 text-amber-300" /> : <Moon className="w-5 h-5 text-indigo-300" />,
+      active: false,
+      onClick: onToggleTheme,
+      tone: 'bg-amber-600/70 border-amber-300',
+    },
+    {
+      id: 'reset',
+      label: 'Reset Chats',
+      icon: <RotateCcw className="w-5 h-5 text-cyan-200" />,
+      active: false,
+      onClick: onResetChats,
+      tone: 'bg-cyan-600/70 border-cyan-300',
+    },
+  ];
+
+  // Dwell ring circumference
+  const ringR = 24;
+  const ringCirc = 2 * Math.PI * ringR;
+  const ringDashOffset = ringCirc * (1 - dwellProgress);
 
   return (
     <>
-      {/* Global Fullscreen Tony Stark Arc-Reactor Hand Cursor, Target-Lock & Click Ripple Overlay */}
+      {/* Global Fullscreen Arc-Reactor Hand Cursor, Target-Lock, Dwell Ring & Click Ripple Overlay */}
       <div
         data-jarvis-cursor-overlay="true"
-        className="fixed inset-0 pointer-events-none z-[80] overflow-hidden"
+        className="fixed inset-0 pointer-events-none z-[95] overflow-hidden"
         aria-hidden="true"
       >
-        {/* Target Lock Highlight Box around locked UI feature or chat bubble */}
         {cursorPos.visible && targetLock && (
           <div
             style={{
-              left: targetLock.left - 3,
-              top: targetLock.top - 3,
-              width: targetLock.width + 6,
-              height: targetLock.height + 6,
+              left: targetLock.left - 4,
+              top: targetLock.top - 4,
+              width: targetLock.width + 8,
+              height: targetLock.height + 8,
             }}
-            className={`fixed rounded-xl border-2 transition-all duration-75 ${
-              isPinchActive
-                ? 'border-amber-400 bg-amber-400/10 shadow-[0_0_24px_rgba(245,158,11,0.45)]'
+            className={`fixed rounded-2xl border-2 transition-all duration-75 ${
+              isActionActive
+                ? 'border-amber-400 bg-amber-400/15 shadow-[0_0_28px_rgba(245,158,11,0.5)]'
                 : targetLock.kind === 'chat'
-                  ? 'border-cyan-400 bg-cyan-400/5 shadow-[0_0_18px_rgba(34,211,238,0.3)]'
-                  : 'border-emerald-400 bg-emerald-400/10 shadow-[0_0_18px_rgba(16,185,129,0.35)]'
+                  ? 'border-cyan-400 bg-cyan-400/10 shadow-[0_0_20px_rgba(34,211,238,0.35)]'
+                  : 'border-emerald-400 bg-emerald-400/12 shadow-[0_0_22px_rgba(16,185,129,0.4)]'
             }`}
           />
         )}
 
-        {/* Holographic Pinch Click Ripple */}
         {clickRipple && (
           <div
             key={clickRipple.id}
             style={{
-              transform: `translate3d(${clickRipple.x - 28}px, ${clickRipple.y - 28}px, 0)`,
+              transform: `translate3d(${clickRipple.x - 32}px, ${clickRipple.y - 32}px, 0)`,
             }}
-            className="w-14 h-14 relative"
+            className="w-16 h-16 relative"
           >
-            <div className="absolute inset-0 rounded-full border-2 border-amber-300 animate-ping" />
-            <div className="absolute left-16 top-3 px-2 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-extrabold whitespace-nowrap shadow-lg">
-              PINCHED · {clickRipple.label}
+            <div className="absolute inset-0 rounded-full border-[3px] border-amber-300 animate-ping" />
+            <div className="absolute left-[72px] top-4 px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-extrabold whitespace-nowrap shadow-xl">
+              CLICKED · {clickRipple.label}
             </div>
           </div>
         )}
 
-        {/* Arc-Reactor Cursor */}
         {cursorPos.visible && (
           <div
             style={{
-              transform: `translate3d(${cursorPos.x - 24}px, ${cursorPos.y - 24}px, 0)`,
+              transform: `translate3d(${cursorPos.x - 28}px, ${cursorPos.y - 28}px, 0)`,
             }}
-            className="w-12 h-12 relative transition-transform duration-75"
+            className="w-14 h-14 relative"
           >
+            {/* Circular Auto-Dwell Progress Ring */}
+            {dwellProgress > 0 && (
+              <svg className="w-14 h-14 -rotate-90 absolute inset-0" viewBox="0 0 56 56">
+                <circle cx="28" cy="28" r={ringR} stroke="rgba(16,185,129,0.28)" strokeWidth="4" fill="none" />
+                <circle
+                  cx="28"
+                  cy="28"
+                  r={ringR}
+                  stroke="#34d399"
+                  strokeWidth="4"
+                  strokeLinecap="round"
+                  fill="none"
+                  strokeDasharray={ringCirc}
+                  strokeDashoffset={ringDashOffset}
+                />
+              </svg>
+            )}
+
             <div
-              className={`absolute inset-0 rounded-full border-2 ${
-                isPinchActive
-                  ? 'border-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.85)] scale-90'
+              className={`absolute inset-1.5 rounded-full border-2 ${
+                isActionActive
+                  ? 'border-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.9)] scale-90'
                   : gesture === 'PALM_RESET'
-                    ? 'border-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.8)] scale-110'
-                    : 'border-cyan-400 shadow-[0_0_18px_rgba(34,211,238,0.75)]'
-              } transition-all`}
+                    ? 'border-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.9)] scale-110'
+                    : 'border-cyan-400 shadow-[0_0_18px_rgba(34,211,238,0.8)]'
+              } transition-transform duration-75`}
             />
             <div
-              className={`absolute inset-2.5 rounded-full border border-dashed ${
-                isPinchActive ? 'border-amber-300' : 'border-cyan-300'
+              className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full ${
+                isActionActive ? 'bg-amber-400' : 'bg-cyan-300'
               }`}
             />
             <div
-              className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-2 h-2 rounded-full ${
-                isPinchActive ? 'bg-amber-400' : 'bg-cyan-300'
-              }`}
-            />
-            <div
-              className={`absolute left-14 top-2 px-2 py-0.5 rounded bg-slate-950/90 border text-[10px] font-mono font-bold whitespace-nowrap ${
-                isPinchActive
-                  ? 'border-amber-400/60 text-amber-300'
+              className={`absolute left-16 top-3 px-2 py-0.5 rounded-md bg-slate-950/90 border text-[10px] font-mono font-bold whitespace-nowrap shadow-lg ${
+                isActionActive
+                  ? 'border-amber-400/70 text-amber-300'
                   : targetLock
-                    ? 'border-emerald-400/60 text-emerald-300'
-                    : 'border-cyan-400/50 text-cyan-300'
+                    ? 'border-emerald-400/70 text-emerald-300'
+                    : 'border-cyan-400/60 text-cyan-300'
               }`}
             >
-              {gesture === 'PINCH_GRAB'
-                ? 'PINCH · MOVING'
-                : gesture === 'PINCH_CLICK'
-                  ? `CLICKED · ${targetLock?.label || 'ACTION'}`
-                  : gesture === 'PINCH_SLIDER'
-                    ? 'PINCH · SLIDER'
-                    : targetLock
-                      ? `TARGET · ${targetLock.label}`
-                      : gesture}
+              {dwellProgress > 0
+                ? `HOLD CLICK · ${Math.round(dwellProgress * 100)}%`
+                : targetLock
+                  ? `${targetLock.label}`
+                  : gesture}
             </div>
           </div>
         )}
       </div>
 
-      {/* Offscreen active video element (never display:none so mobile/desktop Chromium keeps decoding frames) */}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        className="fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none"
-      />
-
-      {/* Floating J.A.R.V.I.S. Spatial HUD Control Panel (App-Wide Persistent) */}
+      {/* Main Camera & Controls Container: FULLSCREEN by default, or compact floating mini-HUD */}
       <div
         data-jarvis-hud-panel="true"
-        style={{
-          transform: `translate3d(${hudOffset.x}px, ${hudOffset.y}px, 0)`,
-        }}
-        className="fixed bottom-20 left-3 sm:left-5 z-[60] w-[min(380px,calc(100vw-1.5rem))] rounded-2xl bg-slate-950/95 border border-cyan-500/40 text-slate-100 shadow-2xl shadow-cyan-950/50 backdrop-blur-md overflow-hidden"
+        style={
+          isFullscreenCam
+            ? undefined
+            : { transform: `translate3d(${hudOffset.x}px, ${hudOffset.y}px, 0)` }
+        }
+        className={
+          isFullscreenCam
+            ? 'fixed inset-0 z-[75] w-screen h-[100dvh] bg-slate-950 text-white overflow-hidden flex flex-col'
+            : 'fixed bottom-4 left-3 sm:left-5 z-[75] w-[min(320px,calc(100vw-1.5rem))] rounded-2xl bg-slate-950/92 border border-cyan-500/50 text-white shadow-2xl overflow-hidden backdrop-blur-md'
+        }
       >
-        {/* HUD Header (Pinchable to move HUD anywhere) */}
+        {/* LIVE NATIVE HD CAMERA LAYER (Zero frame downscaling, zero dark muddy tint!) */}
         <div
-          data-jarvis-hud-drag="true"
-          className="px-3.5 py-2.5 border-b border-cyan-500/25 flex items-center justify-between gap-2 bg-gradient-to-r from-cyan-950/85 via-slate-950 to-indigo-950/75"
+          className={
+            isFullscreenCam
+              ? 'absolute inset-0 bg-slate-950 overflow-hidden'
+              : 'relative w-full aspect-[16/10] bg-slate-950 overflow-hidden'
+          }
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <Cpu className="w-4 h-4 text-cyan-400 shrink-0" />
-            <div className="min-w-0">
-              <div className="text-xs font-extrabold tracking-wide text-cyan-200 truncate">
-                NeXuLa Full-App Hand HUD
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            className={`absolute inset-0 w-full h-full object-cover transition-transform ${
+              mirrorFeed ? '-scale-x-100' : ''
+            } ${isCameraActive ? 'opacity-100' : 'opacity-0'}`}
+          />
+          <canvas
+            ref={canvasRef}
+            className="absolute inset-0 w-full h-full pointer-events-none"
+          />
+
+          {/* Standby background when camera is off */}
+          {!isCameraActive && mode !== 'manual' && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-gradient-to-b from-slate-900 via-[#060c1a] to-slate-950 gap-4">
+              <div className="w-16 h-16 rounded-3xl bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-cyan-300 shadow-xl shadow-cyan-950/50">
+                <Camera className="w-8 h-8" />
               </div>
-              <div className="text-[10px] font-mono text-cyan-400/80 tabular-nums truncate">
-                {gesture} · {fps} FPS · {movedCount} chats moved
+              <div className="space-y-1.5 max-w-md">
+                <h2 className="text-lg font-extrabold text-white">NeXuLa Easy Hand Control</h2>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Use one hand to control NeXuS, play Games, or download the Windows script to control your entire PC desktop.
+                </p>
+              </div>
+              <div className="grid grid-cols-3 gap-2 max-w-md w-full text-[11px]">
+                <div className="p-2.5 rounded-xl bg-white/8 border border-white/15">
+                  <div className="font-extrabold text-cyan-300">1. Point</div>
+                  <div className="text-slate-300 mt-0.5">Move cursor</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white/8 border border-white/15">
+                  <div className="font-extrabold text-emerald-300">2. Hold / Pinch</div>
+                  <div className="text-slate-300 mt-0.5">Easy click</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white/8 border border-white/15">
+                  <div className="font-extrabold text-amber-300">3. 2 Fingers</div>
+                  <div className="text-slate-300 mt-0.5">Scroll page</div>
+                </div>
+              </div>
+              {errorMsg && (
+                <div className="max-w-sm px-3 py-2 rounded-xl bg-rose-500/20 border border-rose-500/50 text-xs text-rose-100 flex items-center gap-2 text-left">
+                  <AlertCircle className="w-4 h-4 text-rose-300 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+              {mode === 'browser-cv' ? (
+                <button
+                  type="button"
+                  disabled={isStartingCamera}
+                  onClick={() => void startBrowserCamera()}
+                  className="min-h-[48px] px-6 rounded-2xl bg-gradient-to-r from-cyan-500 to-indigo-600 hover:brightness-110 text-white text-sm font-extrabold flex items-center gap-2 shadow-xl shadow-cyan-500/30 cursor-pointer disabled:opacity-60"
+                >
+                  <Camera className="w-5 h-5" />
+                  <span>{isStartingCamera ? 'Starting HD Camera...' : 'Start HD Camera'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={pythonConnected ? stopPythonBridge : connectPythonBridge}
+                  className="min-h-[48px] px-6 rounded-2xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold cursor-pointer"
+                >
+                  {pythonConnected ? 'Connected to OpenCV' : 'Connect Python OpenCV'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Subtle top & bottom gradients ONLY along edges so center camera stays 100% crisp & bright */}
+          {isFullscreenCam && isCameraActive && (
+            <>
+              <div className="pointer-events-none absolute top-0 inset-x-0 h-24 bg-gradient-to-b from-black/65 to-transparent" />
+              <div className="pointer-events-none absolute bottom-0 inset-x-0 h-44 bg-gradient-to-t from-black/75 to-transparent" />
+            </>
+          )}
+        </div>
+
+        {/* TOP BAR INSIDE CAMERA (Touch & Hand Friendly) */}
+        <div
+          data-jarvis-hud-drag={!isFullscreenCam ? 'true' : undefined}
+          className={`relative z-20 flex flex-wrap items-center justify-between gap-2 ${
+            isFullscreenCam ? 'p-3 sm:p-4' : 'px-2.5 py-2 bg-slate-950/90 border-b border-cyan-500/30'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 px-3 py-1.5 rounded-2xl bg-black/50 backdrop-blur-md border border-white/15">
+            <Cpu className="w-4 h-4 text-cyan-300 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-extrabold text-white truncate">
+                {isFullscreenCam ? 'NeXuLa Camera' : 'NeXuLa Mini'} · {cameraResolution}
+              </div>
+              <div className="text-[10px] font-mono text-cyan-300 tabular-nums truncate">
+                {fps} FPS · {gesture} {movedCount > 0 ? `· ${movedCount} moved` : ''}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
-            {movedCount > 0 && (
-              <button
-                type="button"
-                onClick={onResetChats}
-                title="Reset moved chat cards"
-                className="p-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-500/30 text-cyan-300 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            )}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {/* One-Hand Easy Auto-Dwell Click Toggle */}
             <button
               type="button"
-              onClick={() => setIsMinimized(m => !m)}
-              title={isMinimized ? 'Expand HUD' : 'Minimize HUD'}
-              className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 cursor-pointer"
+              onClick={() => setDwellEnabled(v => !v)}
+              title="Auto-click by simply pointing at a button for 0.7s"
+              className={`min-h-[40px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 backdrop-blur-md border cursor-pointer transition-colors ${
+                dwellEnabled
+                  ? 'bg-emerald-500/80 border-emerald-200 text-slate-950'
+                  : 'bg-black/50 border-white/20 text-slate-200'
+              }`}
             >
-              {isMinimized ? <Maximize2 className="w-3.5 h-3.5" /> : <Minimize2 className="w-3.5 h-3.5" />}
+              <Target className="w-4 h-4" />
+              <span className={isFullscreenCam ? 'inline' : 'hidden'}>
+                {dwellEnabled ? 'Easy Click ON' : 'Easy Click OFF'}
+              </span>
             </button>
+
+            {mode === 'browser-cv' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+                    setFacingMode(nextFacing);
+                    setMirrorFeed(nextFacing === 'user');
+                    setSelectedCameraId('auto');
+                    if (isCameraActive) void startBrowserCamera('auto', nextFacing);
+                  }}
+                  title="Flip Front / Rear Camera"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/50 hover:bg-black/70 border border-white/20 backdrop-blur-md text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4 text-cyan-300" />
+                  {isFullscreenCam && <span>{facingMode === 'user' ? 'Front' : 'Back'}</span>}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMirrorFeed(m => !m)}
+                  title="Mirror Camera"
+                  className={`min-h-[40px] w-10 rounded-xl border backdrop-blur-md flex items-center justify-center cursor-pointer ${
+                    mirrorFeed
+                      ? 'bg-cyan-500/60 border-cyan-200 text-white'
+                      : 'bg-black/50 border-white/20 text-slate-300'
+                  }`}
+                >
+                  <FlipHorizontal2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
+
+            {isFullscreenCam && (
+              <button
+                type="button"
+                onClick={() => setShowControlsSheet(v => !v)}
+                title="Mode & OpenCV Settings"
+                className={`min-h-[40px] px-3 rounded-xl border backdrop-blur-md text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                  showControlsSheet
+                    ? 'bg-cyan-500/80 border-cyan-200 text-slate-950'
+                    : 'bg-black/50 border-white/20 text-white'
+                }`}
+              >
+                <SlidersHorizontal className="w-4 h-4" />
+                <span className="hidden sm:inline">Mode</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsFullscreenCam(v => !v)}
+              title={isFullscreenCam ? 'Minimize to corner & view app' : 'Expand camera fullscreen'}
+              className="min-h-[40px] px-3 rounded-xl bg-black/50 hover:bg-black/70 border border-white/20 backdrop-blur-md text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              {isFullscreenCam ? (
+                <>
+                  <Minimize2 className="w-4 h-4 text-cyan-300" />
+                  <span className="hidden sm:inline">Mini</span>
+                </>
+              ) : (
+                <Maximize2 className="w-4 h-4 text-cyan-300" />
+              )}
+            </button>
+
             <button
               type="button"
               onClick={onClose}
-              title="Close NeXuLa Hand HUD"
-              className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 cursor-pointer"
+              title="Close NeXuLa Camera"
+              className="min-h-[40px] w-10 rounded-xl bg-rose-600/85 hover:bg-rose-500 border border-rose-300/60 backdrop-blur-md text-white flex items-center justify-center cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {!isMinimized && (
-          <div className="p-3 space-y-2.5">
-            {/* Gesture Action Mode Switcher (Smart Auto vs App Click vs Move Chats) */}
-            <div className="grid grid-cols-3 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
-              <button
-                type="button"
-                onClick={() => setActionMode('smart')}
-                className={`py-1.5 px-1.5 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
-                  actionMode === 'smart'
-                    ? 'bg-emerald-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <Sparkles className="w-3 h-3" />
-                <span>Smart Auto</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActionMode('control')}
-                className={`py-1.5 px-1.5 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
-                  actionMode === 'control'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <MousePointerClick className="w-3 h-3" />
-                <span>App Click</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActionMode('move-chats')}
-                className={`py-1.5 px-1.5 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
-                  actionMode === 'move-chats'
-                    ? 'bg-amber-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <Move className="w-3 h-3" />
-                <span>Move Chats</span>
-              </button>
+        {/* Optional Mode / Camera Selector Sheet INSIDE Fullscreen Camera */}
+        {isFullscreenCam && showControlsSheet && (
+          <div className="relative z-20 mx-3 sm:mx-4 p-3 rounded-2xl bg-black/75 backdrop-blur-xl border border-white/20 max-w-md space-y-2.5 shadow-2xl">
+            <div className="text-[11px] font-bold text-cyan-200 flex items-center justify-between">
+              <span>Tracking &amp; Gesture Controls</span>
+              <span className="text-slate-300 font-normal">Pinch: {pinchRatio.toFixed(2)}</span>
             </div>
 
-            {/* Engine Switcher */}
-            <div className="grid grid-cols-3 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('browser-cv');
-                  stopPythonBridge();
-                }}
-                className={`py-1.5 px-2 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap ${
-                  mode === 'browser-cv' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Webcam CV
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('python-opencv');
-                  stopCameraPipeline();
-                }}
-                className={`py-1.5 px-2 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap ${
-                  mode === 'python-opencv' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Python OpenCV
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('manual');
-                  stopCameraPipeline();
-                  stopPythonBridge();
-                }}
-                className={`py-1.5 px-2 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap ${
-                  mode === 'manual' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Drag Cards
-              </button>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['smart', 'control', 'move-chats'] as JarvisActionMode[]).map(m => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setActionMode(m)}
+                  className={`min-h-[38px] rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 border cursor-pointer ${
+                    actionMode === m
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-200'
+                      : 'bg-white/10 text-white border-white/15'
+                  }`}
+                >
+                  {m === 'smart' ? <Sparkles className="w-3.5 h-3.5" /> : m === 'control' ? <MousePointerClick className="w-3.5 h-3.5" /> : <Move className="w-3.5 h-3.5" />}
+                  <span>{m === 'smart' ? 'Smart' : m === 'control' ? 'Click' : 'Move'}</span>
+                </button>
+              ))}
             </div>
 
-            {errorMsg && (
-              <div className="p-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200 flex items-start justify-between gap-2">
-                <div className="flex items-start gap-2">
-                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
-                </div>
-                {typeof window !== 'undefined' && window.self !== window.top && (
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-2 py-1 rounded bg-rose-500/30 hover:bg-rose-500/50 text-white text-[10px] font-bold whitespace-nowrap shrink-0"
-                  >
-                    Full Tab
-                  </a>
-                )}
-              </div>
-            )}
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['browser-cv', 'python-opencv', 'manual'] as JarvisTrackingMode[]).map(m => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    setMode(m);
+                    if (m !== 'browser-cv') stopCameraPipeline();
+                    if (m !== 'python-opencv') stopPythonBridge();
+                  }}
+                  className={`min-h-[36px] rounded-xl text-[11px] font-bold border cursor-pointer ${
+                    mode === m
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-200'
+                      : 'bg-white/10 text-slate-200 border-white/15'
+                  }`}
+                >
+                  {m === 'browser-cv' ? 'HD Camera' : m === 'python-opencv' ? 'Python CV' : 'Drag Only'}
+                </button>
+              ))}
+            </div>
 
-            {/* Live HUD Skeleton Canvas */}
-            {mode !== 'manual' && (
-              <div className="relative rounded-xl overflow-hidden border border-cyan-500/35 bg-[#060c1a] aspect-[16/10]">
-                <canvas
-                  ref={canvasRef}
-                  width={320}
-                  height={200}
-                  className="w-full h-full object-cover block"
-                />
-                <div className="absolute top-2 left-2 right-2 flex items-center justify-between text-[10px] font-mono pointer-events-none gap-1">
-                  <span className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-cyan-500/40 text-cyan-300 truncate">
-                    {statusMsg}
-                  </span>
-                  <span className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-cyan-500/40 text-amber-300 tabular-nums shrink-0">
-                    Pinch {pinchDist.toFixed(2)}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {mode === 'browser-cv' && (
-              <div className="space-y-2">
-                <div className="flex items-center gap-1.5">
-                  {isCameraActive ? (
-                    <button
-                      type="button"
-                      onClick={stopCameraPipeline}
-                      className="flex-1 min-h-[36px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <CameraOff className="w-3.5 h-3.5" />
-                      <span>Stop Camera</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={isStartingCamera}
-                      onClick={() => void startBrowserCamera()}
-                      className="flex-1 min-h-[36px] px-3 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:brightness-110 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      <Camera className="w-3.5 h-3.5" />
-                      <span>{isStartingCamera ? 'Starting Camera...' : 'Start Hand Control Camera'}</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextFacing = facingMode === 'user' ? 'environment' : 'user';
-                      setFacingMode(nextFacing);
-                      setMirrorFeed(nextFacing === 'user');
-                      setSelectedCameraId('auto');
-                      if (isCameraActive) {
-                        void startBrowserCamera('auto', nextFacing);
-                      }
-                    }}
-                    title="Flip Front / Rear Camera"
-                    className="min-h-[36px] px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>{facingMode === 'user' ? 'Front' : 'Back'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setMirrorFeed(m => !m)}
-                    title={mirrorFeed ? 'Mirror ON' : 'Mirror OFF'}
-                    className={`min-h-[36px] px-2.5 rounded-xl border text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0 ${
-                      mirrorFeed
-                        ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-200'
-                        : 'bg-slate-900 border-slate-700 text-slate-400'
-                    }`}
-                  >
-                    <FlipHorizontal2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                {availableCameras.length > 1 && (
-                  <select
-                    value={selectedCameraId}
-                    onChange={e => {
-                      const nextId = e.target.value;
-                      setSelectedCameraId(nextId);
-                      if (isCameraActive) {
-                        void startBrowserCamera(nextId, facingMode);
-                      }
-                    }}
-                    className="w-full rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300"
-                  >
-                    <option value="auto">Auto Camera ({facingMode === 'user' ? 'Front' : 'Rear'})</option>
-                    {availableCameras.map(cam => (
-                      <option key={cam.deviceId} value={cam.deviceId}>
-                        {cam.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
+            {availableCameras.length > 1 && mode === 'browser-cv' && (
+              <select
+                value={selectedCameraId}
+                onChange={e => {
+                  const nextId = e.target.value;
+                  setSelectedCameraId(nextId);
+                  if (isCameraActive) void startBrowserCamera(nextId, facingMode);
+                }}
+                className="w-full min-h-[38px] rounded-xl bg-slate-900 border border-white/20 px-3 text-xs text-white"
+              >
+                <option value="auto">Auto Camera ({facingMode === 'user' ? 'Front' : 'Rear'})</option>
+                {availableCameras.map(cam => (
+                  <option key={cam.deviceId} value={cam.deviceId}>
+                    {cam.label}
+                  </option>
+                ))}
+              </select>
             )}
 
             {mode === 'python-opencv' && (
-              <div className="space-y-2 text-[11px]">
-                <div className="flex items-center gap-2">
+              <div className="space-y-1.5 text-[11px]">
+                <div className="flex gap-1.5">
                   <input
                     type="text"
                     value={pythonChannel}
                     onChange={e => setPythonChannel(e.target.value)}
-                    placeholder="Channel ID (default)"
-                    className="flex-1 min-h-[34px] rounded-lg bg-slate-900 border border-slate-700 px-2.5 text-xs font-mono text-cyan-200"
+                    placeholder="Channel ID"
+                    className="flex-1 min-h-[36px] rounded-xl bg-slate-900 border border-white/20 px-2.5 text-xs font-mono text-cyan-200"
                   />
                   <button
                     type="button"
                     onClick={pythonConnected ? stopPythonBridge : connectPythonBridge}
-                    className={`min-h-[34px] px-3 rounded-lg text-xs font-bold cursor-pointer ${
-                      pythonConnected
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-cyan-600 hover:bg-cyan-500 text-white'
-                    }`}
+                    className="min-h-[36px] px-3 rounded-xl bg-cyan-500 text-slate-950 font-bold cursor-pointer"
                   >
-                    {pythonConnected ? 'Connected' : 'Listen'}
+                    {pythonConnected ? 'Stop' : 'Listen'}
                   </button>
                 </div>
-
-                <div className="p-2 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-cyan-300 flex items-center gap-1">
-                      <Terminal className="w-3 h-3" /> OpenCV Python Bridge
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <a
-                        href="/nexus_nexula_opencv.py"
-                        download="nexus_nexula_opencv.py"
-                        className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 text-[10px] font-bold flex items-center gap-1"
-                      >
-                        <Download className="w-3 h-3" /> .py
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(pythonRunCmd).catch(() => {});
-                          setCopiedCmd(true);
-                          window.setTimeout(() => setCopiedCmd(false), 1600);
-                        }}
-                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                  </div>
-                  <code className="block text-[10px] font-mono text-slate-300 break-all leading-relaxed">
-                    {pythonRunCmd}
-                  </code>
+                <div className="flex items-center gap-2">
+                  <a
+                    href="/nexus_nexula_opencv.py"
+                    download="nexus_nexula_opencv.py"
+                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 text-cyan-200 font-bold flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" /> .py Script
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(pythonRunCmd).catch(() => {});
+                      setCopiedCmd(true);
+                      window.setTimeout(() => setCopiedCmd(false), 1500);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedCmd ? 'Copied' : 'Copy Cmd'}</span>
+                  </button>
                 </div>
               </div>
             )}
 
-            {mode === 'manual' && (
-              <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-100 leading-relaxed flex items-start gap-2">
-                <Hand className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
-                <span>
-                  Spatial Drag Active: Grab the move handle on any chat message in Omni Lab to arrange cards anywhere on screen.
-                </span>
+            {/* Whole Windows PC System Control */}
+            <div className="pt-2 border-t border-white/15 space-y-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-extrabold text-amber-300">
+                <Monitor className="w-3.5 h-3.5" />
+                <span>Control Whole Windows PC</span>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-snug">
+                Web browsers cannot move the Windows OS cursor outside this tab. Download the helper script to control your entire Windows desktop (cursor, clicks, drag, right-click, scroll).
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href="/nexus_nexula_windows.py"
+                  download="nexus_nexula_windows.py"
+                  className="min-h-[34px] px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Windows Script (.py)</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(windowsRunCmd).catch(() => {});
+                    setCopiedWinCmd(true);
+                    window.setTimeout(() => setCopiedWinCmd(false), 1500);
+                  }}
+                  className="min-h-[34px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedWinCmd ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedWinCmd ? 'Copied!' : 'Copy Run Command'}</span>
+                </button>
+              </div>
+              <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/10 text-[10px] font-mono text-cyan-200 overflow-x-auto whitespace-nowrap">
+                {windowsRunCmd}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Spacer pushing NeXuS Feature Buttons to bottom inside Fullscreen Camera */}
+        {isFullscreenCam && <div className="flex-1 pointer-events-none" />}
+
+        {/* BOTTOM DOCK INSIDE FULLSCREEN CAMERA — Big Easy-to-Touch / Easy-to-Hand-Click NeXuS Feature Buttons */}
+        {isFullscreenCam ? (
+          <div className="relative z-20 p-3 sm:p-5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-white/90 font-semibold">
+              <div className="px-2.5 py-1 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 truncate">
+                {statusMsg}
+              </div>
+              <div className="hidden sm:flex items-center gap-3 px-3 py-1 rounded-xl bg-black/50 backdrop-blur-md border border-white/15 text-[11px]">
+                <span><strong className="text-cyan-300">Point:</strong> Aim</span>
+                <span><strong className="text-emerald-300">Hold 0.7s / Fist / Pinch:</strong> Click</span>
+                <span><strong className="text-amber-300">2 Fingers:</strong> Scroll</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2 sm:gap-2.5">
+              {featureButtons.map(btn => (
+                <button
+                  key={btn.id}
+                  type="button"
+                  onClick={btn.onClick}
+                  className={`min-h-[56px] sm:min-h-[64px] px-2 py-2 rounded-2xl border backdrop-blur-md flex flex-col items-center justify-center gap-1 text-xs font-extrabold text-white transition-all cursor-pointer active:scale-95 shadow-lg ${
+                    btn.active
+                      ? `${btn.tone} shadow-cyan-500/25`
+                      : 'bg-black/48 hover:bg-black/68 border-white/20'
+                  }`}
+                >
+                  {btn.icon}
+                  <span className="truncate max-w-full">{btn.label}</span>
+                </button>
+              ))}
+            </div>
+
+            {mode === 'browser-cv' && isCameraActive && (
+              <div className="flex items-center justify-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={stopCameraPipeline}
+                  className="min-h-[42px] px-5 rounded-2xl bg-rose-600/85 hover:bg-rose-500 border border-rose-300/60 backdrop-blur-md text-xs font-bold text-white flex items-center gap-2 cursor-pointer"
+                >
+                  <CameraOff className="w-4 h-4" />
+                  <span>Stop Camera</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsFullscreenCam(false)}
+                  className="min-h-[42px] px-5 rounded-2xl bg-black/55 hover:bg-black/75 border border-white/25 backdrop-blur-md text-xs font-bold text-cyan-200 flex items-center gap-2 cursor-pointer"
+                >
+                  <Hand className="w-4 h-4" />
+                  <span>Use Hand Cursor on App</span>
+                </button>
               </div>
             )}
-
-            {/* Quick Gesture Launcher Dock for ALL NeXuS Features */}
-            <div className="pt-2 border-t border-slate-800">
-              <div className="text-[10px] font-semibold text-slate-400 mb-1.5">
-                Pinch any tile below or aim anywhere in NeXuS:
-              </div>
-              <div className="grid grid-cols-4 gap-1">
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('ailab')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'ailab'
-                      ? 'bg-indigo-600/30 border-indigo-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <Sparkles className="w-3 h-3 text-cyan-400" />
-                  <span>Omni Lab</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('live')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'live'
-                      ? 'bg-cyan-600/30 border-cyan-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <AudioLines className="w-3 h-3 text-cyan-300" />
-                  <span>Talk Live</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('studio', 'voice')}
-                  className="py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-                >
-                  <Mic className="w-3 h-3 text-purple-400" />
-                  <span>Voice Gen</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('studio', 'video')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'studio'
-                      ? 'bg-purple-600/30 border-purple-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <Clapperboard className="w-3 h-3 text-purple-400" />
-                  <span>Media</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('studio', 'music')}
-                  className="py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-                >
-                  <Music className="w-3 h-3 text-fuchsia-400" />
-                  <span>Music</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('explore')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'explore'
-                      ? 'bg-cyan-600/30 border-cyan-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <Compass className="w-3 h-3 text-cyan-400" />
-                  <span>Maps/AI</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('asi')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'asi'
-                      ? 'bg-violet-600/30 border-violet-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <BrainCircuit className="w-3 h-3 text-fuchsia-400" />
-                  <span>ASI</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('dev')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'dev'
-                      ? 'bg-emerald-600/30 border-emerald-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <Terminal className="w-3 h-3 text-emerald-400" />
-                  <span>Dev/APK</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('security')}
-                  className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border ${
-                    activeTab === 'security'
-                      ? 'bg-indigo-600/30 border-indigo-400 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <Shield className="w-3 h-3 text-emerald-400" />
-                  <span>Security</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenHelper}
-                  className="py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-                >
-                  <Bot className="w-3 h-3 text-cyan-400" />
-                  <span>Helper</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onToggleTheme}
-                  className="py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center gap-0.5 cursor-pointer border bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-                >
-                  {themeMode === 'dark' ? (
-                    <Sun className="w-3 h-3 text-amber-400" />
-                  ) : (
-                    <Moon className="w-3 h-3 text-indigo-400" />
-                  )}
-                  <span>{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Gesture Legend */}
-            <div className="grid grid-cols-2 gap-1 text-[10px] text-slate-300 pt-1.5 border-t border-slate-800">
-              <div><strong className="text-cyan-300">Index Finger:</strong> Aim Cursor</div>
-              <div><strong className="text-amber-300">Pinch Thumb+Idx:</strong> Click / Move</div>
-              <div><strong className="text-cyan-300">2 Fingers Up:</strong> Scroll Any View</div>
-              <div><strong className="text-emerald-300">Open Palm 1.2s:</strong> Reset Chats</div>
-            </div>
+          </div>
+        ) : (
+          /* Compact Mini-HUD controls when viewing underlying NeXuS tabs */
+          <div className="p-2 flex items-center justify-between gap-1.5 bg-slate-950/95 border-t border-cyan-500/30">
+            <button
+              type="button"
+              onClick={() => setIsFullscreenCam(true)}
+              className="flex-1 min-h-[36px] px-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>Fullscreen Camera</span>
+            </button>
+            {isCameraActive ? (
+              <button
+                type="button"
+                onClick={stopCameraPipeline}
+                className="min-h-[36px] px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <CameraOff className="w-3.5 h-3.5" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void startBrowserCamera()}
+                className="min-h-[36px] px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>Start</span>
+              </button>
+            )}
           </div>
         )}
       </div>

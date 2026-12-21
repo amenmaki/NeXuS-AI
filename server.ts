@@ -10,6 +10,7 @@ import { createServer as createViteServer } from "vite";
 import http from "http";
 import net from "net";
 import dns from "dns/promises";
+import zlib from "zlib";
 
 // Load gitignored .env values at runtime without overwriting injected secrets
 try {
@@ -35,6 +36,77 @@ try {
 const PORT = 3000;
 const app = express();
 app.use(cors());
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (
+    !acceptEncoding.includes('gzip') ||
+    req.method === 'HEAD' ||
+    req.path === '/api/chat' ||
+    req.path === '/api/research' ||
+    req.path === '/api/jarvis-ws' ||
+    req.path === '/api/hand-landmarker-model'
+  ) {
+    return next();
+  }
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  let chunks: Buffer[] = [];
+  let shouldCompress: boolean | null = null;
+  let bypassed = false;
+
+  const canCompressContentType = () => {
+    const ct = String(res.getHeader('Content-Type') || '').toLowerCase();
+    return (
+      !res.getHeader('Content-Encoding') &&
+      (ct.includes('text/') ||
+        ct.includes('application/javascript') ||
+        ct.includes('application/json') ||
+        ct.includes('application/manifest+json') ||
+        ct.includes('image/svg+xml'))
+    );
+  };
+
+  res.write = (chunk: any, encoding?: any, cb?: any): boolean => {
+    if (bypassed) return origWrite(chunk, encoding, cb);
+    if (shouldCompress === null) {
+      shouldCompress = canCompressContentType();
+      if (!shouldCompress) {
+        bypassed = true;
+        return origWrite(chunk, encoding, cb);
+      }
+    }
+    if (chunk) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding as BufferEncoding : 'utf8'));
+    }
+    if (typeof cb === 'function') cb();
+    return true;
+  };
+
+  res.end = (chunk?: any, encoding?: any, cb?: any): any => {
+    if (bypassed) return origEnd(chunk, encoding, cb);
+    if (chunk) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === 'string' ? encoding as BufferEncoding : 'utf8'));
+    }
+    if (shouldCompress === null) {
+      shouldCompress = canCompressContentType();
+    }
+    const raw = Buffer.concat(chunks);
+    chunks = [];
+    if (!shouldCompress || raw.length < 1024 || res.headersSent) {
+      return origEnd(raw, cb);
+    }
+    try {
+      const zipped = zlib.gzipSync(raw, { level: zlib.constants.Z_BEST_SPEED });
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', String(zipped.length));
+      return origEnd(zipped, cb);
+    } catch {
+      return origEnd(raw, cb);
+    }
+  };
+  next();
+});
 app.use(express.json({ limit: '20mb' }));
 
 const upload = multer({ dest: 'uploads/' });
@@ -2794,6 +2866,9 @@ app.post("/api/helper/command", async (req, res) => {
     if (/\basi\b|interest\s*chat|asi\s*tab/.test(lower)) {
       return fastReturn("navigate", "asi", "Opening ASI Interest-Locked Chat.");
     }
+    if (/\b(game|games|arcade|snake|pong|reflex)\b|play\s+(a\s+)?games?/.test(lower)) {
+      return fastReturn("navigate", "games", "Opening NeXuS Games Arcade.");
+    }
     if (/(talk\s*live|live\s*talk|live\s*voice|voice\s*call|avatar)/.test(lower)) {
       return fastReturn("navigate", "live", "Opening NeXuS Talk Live interactive voice studio.");
     }
@@ -2873,7 +2948,7 @@ app.post("/api/helper/command", async (req, res) => {
         systemInstruction:
           "You are the Bixby-style NeXuS System Helper. Route the user's command into one crisp JSON action.\n" +
           "Allowed actionType values:\n" +
-          "- 'navigate': target in ['ailab', 'live', 'studio', 'explore', 'asi', 'dev', 'security'], optional payload.studioSubTab in ['story', 'video', 'image', 'voice', 'music', 'transcribe', 'saved']\n" +
+          "- 'navigate': target in ['ailab', 'live', 'studio', 'explore', 'asi', 'games', 'dev', 'security'], optional payload.studioSubTab in ['story', 'video', 'image', 'voice', 'music', 'transcribe', 'saved']\n" +
           "- 'theme': target in ['dark', 'light']\n" +
           "- 'sync': target in ['sync_now', 'cloud_on', 'offline']\n" +
           "- 'modal': target in ['api', 'debug', 'parental', 'permissions', 'wake_voices']\n" +
@@ -3756,6 +3831,16 @@ async function startServer() {
     }
   });
 
+  app.get('/nexus_nexula_windows.py', (_req, res) => {
+    const pyPath = path.join(process.cwd(), 'public', 'nexus_nexula_windows.py');
+    if (fs.existsSync(pyPath)) {
+      res.setHeader('Content-Disposition', 'attachment; filename="nexus_nexula_windows.py"');
+      res.type('text/x-python; charset=utf-8').sendFile(pyPath);
+    } else {
+      res.status(404).send('Windows script not found');
+    }
+  });
+
   // Serve dynamic Web App Manifest with current origin inside related_applications
   // so navigator.getInstalledRelatedApps() accurately detects installed vs deleted state.
   app.get('/manifest.json', (req, res) => {
@@ -3785,6 +3870,43 @@ async function startServer() {
     }
   });
 
+  // Serve valid Service Worker in dev mode (production uses VitePWA dist/sw.js)
+  app.get('/sw.js', (_req, res) => {
+    const distSw = path.join(process.cwd(), 'dist', 'sw.js');
+    if (process.env.NODE_ENV === 'production' && fs.existsSync(distSw)) {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.sendFile(distSw);
+    }
+    const devSwCode = `
+const CACHE_NAME = 'nexus-pwa-v2';
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.pathname.startsWith('/api/') || url.origin !== self.location.origin) return;
+  event.respondWith(
+    fetch(req).catch(() => caches.match(req).then((r) => r || caches.match('/')))
+  );
+});
+`;
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.send(devSwCode);
+  });
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
@@ -3810,8 +3932,20 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use('/assets', express.static(path.join(distPath, 'assets'), {
+      maxAge: '365d',
+      immutable: true,
+    }));
+    app.use(express.static(distPath, {
+      maxAge: '1h',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.json')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }));
     app.get('*all', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
