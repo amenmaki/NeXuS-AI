@@ -5,7 +5,9 @@ import {
   Mic, Square, Volume2, VolumeX, AudioLines, X,
   Globe, Paperclip, ImagePlus, Search, Pencil, Check, Download,
   Lock, Clock, ExternalLink, Wand2, RotateCcw, Palette, Sun, Moon, WifiOff, Cpu, KeyRound,
-  Smile, ArrowUp, SlidersHorizontal, Copy, Link2, Code2, Plug, PanelLeft, Hand, Move
+  Smile, ArrowUp, SlidersHorizontal, Copy, Link2, Code2, Plug, PanelLeft, Hand, Move,
+  MoreVertical, UserCheck, Brain, Bookmark, GitBranch, ThumbsUp, ThumbsDown,
+  EyeOff, FileText, ChevronDown, Columns2, Share2, ShieldCheck, Music
 } from 'lucide-react';
 import {
   VoiceStudioModal,
@@ -13,6 +15,73 @@ import {
   GeminiVoiceName
 } from './components/VoiceStudioModal';
 import { MarkdownMessage } from './components/MarkdownMessage';
+import { CanvasDraftPanel } from './components/CanvasDraftPanel';
+import {
+  THINKING_LEVEL_MIN,
+  THINKING_LEVEL_MAX,
+  THINKING_LEVEL_STEP,
+  THINKING_PRESETS,
+  BUILTIN_PERSONAS,
+  MODIFY_RESPONSE_OPTIONS,
+  clampThinkingLevel,
+  getThinkingLevelMeta,
+  buildFollowUpSuggestions,
+  SavedPersona,
+} from './utils/chatHelpers';
+import { buildActiveMemoryPromptBlock } from './utils/encryptedMemory';
+import {
+  SLASH_COMMANDS,
+  parseSlashCommand,
+  forgeStudioImagePrompt,
+  IMAGE_REMIX_CHIPS,
+  CONVERSATION_LANGUAGES,
+  ConversationLangCode,
+} from './utils/promptForge';
+import {
+  loadDailyQuota,
+  incrementImageUsage,
+  incrementTextUsage,
+  isImageQuotaReached,
+  DailyQuotaState,
+} from './utils/quotaTracker';
+import { exportNexusShareCard } from './utils/shareCard';
+import { InlineCodePreview, extractRunnableHtmlSnippet } from './components/InlineCodePreview';
+import {
+  NexusThinkingStatus,
+  ThinkingStatusMode,
+  detectThinkingMode,
+  getMoodForThinkingMode,
+} from './components/NexusThinkingStatus';
+import { ChatDocumentCard } from './components/ChatDocumentCard';
+import { SunoAudioCard } from './components/SunoAudioCard';
+import {
+  SunoTrack,
+  isSunoErrorStatus,
+  isSunoTerminalStatus,
+  pollSunoStatus,
+  saveTracksToMusicVault,
+  startSunoGeneration,
+} from './utils/sunoMusic';
+import {
+  BOT_THEME_META,
+  BOTS_UPDATED_EVENT,
+  NexusBot,
+  loadActiveBotId,
+  loadAllBots,
+  saveActiveBotId,
+} from './utils/nexusBots';
+import {
+  DocumentFormat,
+  DocumentIntent,
+  GeneratedDocMeta,
+  buildDocumentBlob,
+  buildDocumentFilename,
+  buildDocumentPromptInstruction,
+  createDocumentMetaAndBlob,
+  detectDocumentIntent,
+  extractDocumentTitle,
+  triggerBlobDownload,
+} from './utils/documentGenerator';
 import { NexusCustomizeModal } from './components/NexusCustomizeModal';
 import { BubbleFrameEmblem, getSuggestedBubbleFrame } from './components/ChatBubbleFrame';
 import {
@@ -94,7 +163,14 @@ interface ChatMessage {
   sources?: GroundingSource[];
   attachmentNames?: string[];
   imageDataUrl?: string;
+  imagePrompt?: string;
+  generatedDoc?: GeneratedDocMeta;
   agentResponses?: AgentReplyItem[];
+  sunoTaskId?: string;
+  sunoTracks?: SunoTrack[];
+  sunoPending?: boolean;
+  sunoStatus?: string;
+  sunoError?: string;
 }
 
 interface ChatSession {
@@ -122,6 +198,8 @@ interface AILabProps {
   onChangeThemeMode?: (mode: 'dark' | 'light') => void;
   jarvisHudOpen?: boolean;
   onToggleJarvisHud?: () => void;
+  onOpenBots?: () => void;
+  onOpenMusic?: () => void;
 }
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -337,6 +415,8 @@ export default function AILab({
   onChangeThemeMode,
   jarvisHudOpen: externalJarvisHudOpen,
   onToggleJarvisHud,
+  onOpenBots,
+  onOpenMusic,
 }: AILabProps) {
   const isOnline = useOnlineStatus();
   const uid = firebaseUser?.uid || null;
@@ -368,6 +448,19 @@ export default function AILab({
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
   const [showThemeLab, setShowThemeLab] = useState(false);
+  const [showChatToolsMenu, setShowChatToolsMenu] = useState(false);
+  const chatToolsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showChatToolsMenu) return;
+    const onOutside = (e: MouseEvent) => {
+      if (chatToolsMenuRef.current && !chatToolsMenuRef.current.contains(e.target as Node)) {
+        setShowChatToolsMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [showChatToolsMenu]);
 
   // J.A.R.V.I.S. Spatial Hand-Movable Chat State (synced with global App-wide JarvisHandHud)
   const [localJarvisHudOpen, setLocalJarvisHudOpen] = useState(false);
@@ -468,9 +561,131 @@ export default function AILab({
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [showNanoBanana, setShowNanoBanana] = useState(false);
-  const [nanoModel, setNanoModel] = useState<'free-animator' | 'gemini-3.1-flash-lite-image' | 'gemini-nano-banana-3'>('free-animator');
+  const [nanoModel, setNanoModel] = useState<
+    | 'free-animator'
+    | 'cloudflare-flux'
+    | 'cloudflare-lightning'
+    | 'cloudflare-sdxl'
+    | 'gemini-3.1-flash-lite-image'
+    | 'gemini-nano-banana-3'
+  >('free-animator');
   const [nanoAspectRatio, setNanoAspectRatio] = useState<'1:1' | '16:9' | '9:16' | '4:3'>('1:1');
   const [isGeneratingImage, setIsGeneratingImage] = useState(false);
+  const [activeThinkingMode, setActiveThinkingMode] = useState<ThinkingStatusMode>('thinking');
+  const [cfImageStatus, setCfImageStatus] = useState<{ configured: boolean; note?: string } | null>(null);
+  const [promptForgeEnabled, setPromptForgeEnabled] = useState<boolean>(true);
+  const [dailyQuota, setDailyQuota] = useState<DailyQuotaState>(() => loadDailyQuota());
+  const [quotaFallbackPrompt, setQuotaFallbackPrompt] = useState<string | null>(null);
+  const [chatLang, setChatLang] = useState<ConversationLangCode>(() => {
+    try {
+      const saved = localStorage.getItem('nexus_chat_lang');
+      if (CONVERSATION_LANGUAGES.some(l => l.code === saved)) {
+        return saved as ConversationLangCode;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'en';
+  });
+  const [compareState, setCompareState] = useState<{
+    open: boolean;
+    loading: boolean;
+    prompt: string;
+    fastText: string;
+    deepText: string;
+    fastError: string;
+    deepError: string;
+  }>({
+    open: false,
+    loading: false,
+    prompt: '',
+    fastText: '',
+    deepText: '',
+    fastError: '',
+    deepError: '',
+  });
+  const [cardNotice, setCardNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nexus_chat_lang', chatLang);
+    } catch {
+      // ignore
+    }
+  }, [chatLang]);
+
+  // Thinking Level 1.0 → 5.5 (step 0.5)
+  const [thinkingLevelNum, setThinkingLevelNum] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem('nexus_thinking_level_num'));
+      return Number.isFinite(raw) && raw >= 1.0 && raw <= 5.5 ? clampThinkingLevel(raw) : 2.5;
+    } catch {
+      return 2.5;
+    }
+  });
+  const [showThinkingPopover, setShowThinkingPopover] = useState(false);
+  const thinkingPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Full Chat Features: Temporary Chat, Personas, Pins, Feedback, Modify Menu, Canvas Panel
+  const [tempChatMode, setTempChatMode] = useState(false);
+  const [activePersonaId, setActivePersonaId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('nexus_active_persona_id') || 'default';
+    } catch {
+      return 'default';
+    }
+  });
+  const [allBots, setAllBots] = useState<NexusBot[]>(() => loadAllBots());
+  const [activeBotId, setActiveBotId] = useState<string | null>(() => loadActiveBotId());
+  const activeBot = activeBotId ? allBots.find(b => b.id === activeBotId) || null : null;
+  const sunoPollTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    const syncBots = () => setAllBots(loadAllBots());
+    const syncActiveBot = () => setActiveBotId(loadActiveBotId());
+    window.addEventListener(BOTS_UPDATED_EVENT, syncBots);
+    window.addEventListener('nexus-active-bot-changed', syncActiveBot);
+    return () => {
+      window.removeEventListener(BOTS_UPDATED_EVENT, syncBots);
+      window.removeEventListener('nexus-active-bot-changed', syncActiveBot);
+      sunoPollTimersRef.current.forEach(t => window.clearTimeout(t));
+      sunoPollTimersRef.current = [];
+    };
+  }, []);
+  const [customPersonas, setCustomPersonas] = useState<SavedPersona[]>(() => {
+    try {
+      const raw = localStorage.getItem('nexus_custom_personas');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [showPersonasModal, setShowPersonasModal] = useState(false);
+  const [newPersonaName, setNewPersonaName] = useState('');
+  const [newPersonaInstruction, setNewPersonaInstruction] = useState('');
+  const [pinnedMsgIds, setPinnedMsgIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`nexus_pinned_msgs_${uid || 'guest'}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [showPinnedModal, setShowPinnedModal] = useState(false);
+  const [msgFeedback, setMsgFeedback] = useState<Record<string, 'up' | 'down'>>(() => {
+    try {
+      const raw = localStorage.getItem('nexus_msg_feedback');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [openModifyMenuFor, setOpenModifyMenuFor] = useState<string | null>(null);
+  const [canvasOpen, setCanvasOpen] = useState(false);
+  const [canvasTitle, setCanvasTitle] = useState('Untitled Draft');
+  const [canvasContent, setCanvasContent] = useState('');
 
   // Ephemeral Chat Lab Multi-Agent Arena (Up to 4 AI Agents, RAM-only — never saved to localStorage/Firestore)
   const [agenticMode, setAgenticMode] = useState(false);
@@ -643,12 +858,168 @@ export default function AILab({
       setSessions(prev => {
         const next = typeof updater === 'function' ? updater(prev) : updater;
         sessionsRef.current = next;
-        persistCompactStorage(getStorageKey(uid), next);
+        if (!tempChatMode) {
+          persistCompactStorage(getStorageKey(uid), next);
+        }
         return next;
       });
     },
-    [uid, persistCompactStorage]
+    [uid, persistCompactStorage, tempChatMode]
   );
+
+  // Persist Thinking Level, Persona, Pins, Feedback & load Cloudflare Image Engine status
+  useEffect(() => {
+    try {
+      localStorage.setItem('nexus_thinking_level_num', String(thinkingLevelNum));
+    } catch {
+      // ignore storage errors
+    }
+  }, [thinkingLevelNum]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nexus_active_persona_id', activePersonaId);
+    } catch {
+      // ignore
+    }
+  }, [activePersonaId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nexus_custom_personas', JSON.stringify(customPersonas));
+    } catch {
+      // ignore
+    }
+  }, [customPersonas]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(`nexus_pinned_msgs_${uid || 'guest'}`, JSON.stringify(pinnedMsgIds));
+    } catch {
+      // ignore
+    }
+  }, [pinnedMsgIds, uid]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nexus_msg_feedback', JSON.stringify(msgFeedback));
+    } catch {
+      // ignore
+    }
+  }, [msgFeedback]);
+
+  useEffect(() => {
+    if (!showThinkingPopover && !openModifyMenuFor) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        showThinkingPopover &&
+        thinkingPopoverRef.current &&
+        !thinkingPopoverRef.current.contains(target)
+      ) {
+        setShowThinkingPopover(false);
+      }
+      if (openModifyMenuFor && !target?.closest('[data-modify-menu-root]')) {
+        setOpenModifyMenuFor(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowThinkingPopover(false);
+        setOpenModifyMenuFor(null);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showThinkingPopover, openModifyMenuFor]);
+
+  // Listen for Command Palette & FLUX Gallery events (Thinking Level, quick prompt, preset image prompt)
+  useEffect(() => {
+    const applyThinking = (lvl: number) => {
+      if (Number.isFinite(lvl)) setThinkingLevelNum(clampThinkingLevel(lvl));
+    };
+    const onSetThinking = (ev: Event) => {
+      delete (window as any).__nexusPendingThinkingLevel;
+      applyThinking(Number((ev as CustomEvent<number>).detail));
+    };
+    const onFluxPreset = (ev: Event) => {
+      delete (window as any).__nexusPendingFluxPrompt;
+      const prompt = String((ev as CustomEvent<string>).detail || '').trim();
+      if (!prompt) return;
+      setShowNanoBanana(true);
+      setNanoModel('cloudflare-flux');
+      setInputMessage(prompt);
+    };
+    const onRunPrompt = (ev: Event) => {
+      delete (window as any).__nexusPendingChatPrompt;
+      const prompt = String((ev as CustomEvent<string>).detail || '').trim();
+      if (!prompt) return;
+      setShowNanoBanana(false);
+      setInputMessage(prompt);
+    };
+
+    if (typeof (window as any).__nexusPendingThinkingLevel === 'number') {
+      applyThinking((window as any).__nexusPendingThinkingLevel);
+      delete (window as any).__nexusPendingThinkingLevel;
+    }
+    if (typeof (window as any).__nexusPendingFluxPrompt === 'string') {
+      setShowNanoBanana(true);
+      setNanoModel('cloudflare-flux');
+      setInputMessage((window as any).__nexusPendingFluxPrompt);
+      delete (window as any).__nexusPendingFluxPrompt;
+    }
+    if (typeof (window as any).__nexusPendingChatPrompt === 'string') {
+      setShowNanoBanana(false);
+      setInputMessage((window as any).__nexusPendingChatPrompt);
+      delete (window as any).__nexusPendingChatPrompt;
+    }
+
+    const onQuotaUpdate = (ev: Event) => {
+      const next = (ev as CustomEvent<DailyQuotaState>).detail;
+      if (next) setDailyQuota(next);
+    };
+    const onOpenImageMode = () => {
+      setShowNanoBanana(true);
+      setNanoModel('cloudflare-flux');
+    };
+    const onToggleVoiceModal = () => {
+      setIsVoiceModalOpen(prev => !prev);
+    };
+
+    window.addEventListener('nexus-set-thinking-level', onSetThinking);
+    window.addEventListener('nexus-flux-preset-prompt', onFluxPreset);
+    window.addEventListener('nexus-run-prompt', onRunPrompt);
+    window.addEventListener('nexus-quota-updated', onQuotaUpdate);
+    window.addEventListener('nexus-open-image-mode', onOpenImageMode);
+    window.addEventListener('nexus-toggle-voice-modal', onToggleVoiceModal);
+    return () => {
+      window.removeEventListener('nexus-set-thinking-level', onSetThinking);
+      window.removeEventListener('nexus-flux-preset-prompt', onFluxPreset);
+      window.removeEventListener('nexus-run-prompt', onRunPrompt);
+      window.removeEventListener('nexus-quota-updated', onQuotaUpdate);
+      window.removeEventListener('nexus-open-image-mode', onOpenImageMode);
+      window.removeEventListener('nexus-toggle-voice-modal', onToggleVoiceModal);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/cloudflare/status')
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (active && d) setCfImageStatus({ configured: Boolean(d.configured), note: d.note });
+      })
+      .catch(() => {
+        // silent fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Switch local cache scope when signed-in user UID changes
   useEffect(() => {
@@ -658,20 +1029,37 @@ export default function AILab({
       sessionsRef.current = loaded;
       setSessions(loaded);
       setActiveSessionId(loaded[0]?.id || `session_${Date.now()}`);
+      try {
+        const rawPins = localStorage.getItem(`nexus_pinned_msgs_${uid || 'guest'}`);
+        const parsedPins = rawPins ? JSON.parse(rawPins) : [];
+        setPinnedMsgIds(Array.isArray(parsedPins) ? parsedPins : []);
+      } catch {
+        setPinnedMsgIds([]);
+      }
     }
   }, [uid]);
 
   useEffect(() => {
     sessionsRef.current = sessions;
-    persistCompactStorage(getStorageKey(uid), sessions);
-  }, [sessions, uid, persistCompactStorage]);
+    if (!tempChatMode) {
+      persistCompactStorage(getStorageKey(uid), sessions);
+    }
+  }, [sessions, uid, persistCompactStorage, tempChatMode]);
 
   useEffect(() => {
-    localStorage.setItem('nexus_voice_settings', JSON.stringify(voiceSettings));
+    try {
+      localStorage.setItem('nexus_voice_settings', JSON.stringify(voiceSettings));
+    } catch {
+      // ignore storage quota errors
+    }
   }, [voiceSettings]);
 
   useEffect(() => {
-    localStorage.setItem('nexus_bubble_style', bubbleStyle);
+    try {
+      localStorage.setItem('nexus_bubble_style', bubbleStyle);
+    } catch {
+      // ignore storage quota errors
+    }
   }, [bubbleStyle]);
 
   useEffect(() => {
@@ -938,6 +1326,7 @@ export default function AILab({
     }
     setPlayingMsgId(null);
     setPreviewingVoice(null);
+    window.dispatchEvent(new CustomEvent('nexus-face-speaking', { detail: { active: false } }));
   }, []);
 
   const playSpeechText = useCallback(
@@ -990,17 +1379,21 @@ export default function AILab({
         audio.onended = () => {
           setPlayingMsgId(null);
           setPreviewingVoice(null);
+          window.dispatchEvent(new CustomEvent('nexus-face-speaking', { detail: { active: false } }));
           if (audioRef.current === audio) audioRef.current = null;
         };
         audio.onerror = () => {
           setPlayingMsgId(null);
           setPreviewingVoice(null);
+          window.dispatchEvent(new CustomEvent('nexus-face-speaking', { detail: { active: false } }));
           setVoiceError('Unable to play synthesized audio.');
         };
+        window.dispatchEvent(new CustomEvent('nexus-face-speaking', { detail: { active: true, intensity: 0.72 } }));
         await audio.play();
       } catch (err: any) {
         setPlayingMsgId(null);
         setPreviewingVoice(null);
+        window.dispatchEvent(new CustomEvent('nexus-face-speaking', { detail: { active: false } }));
         setVoiceError(err?.message || 'Failed to read message aloud.');
       } finally {
         setLoadingTtsId(null);
@@ -1039,6 +1432,8 @@ export default function AILab({
 
   const toggleMicRecording = useCallback(async () => {
     setVoiceError(null);
+    // Interrupt active TTS playback immediately when user speaks (zero-latency hands-free loop)
+    stopAudioPlayback();
     if (isRecordingMic) {
       stopMicRecording(false);
       return;
@@ -1422,11 +1817,69 @@ export default function AILab({
     setActiveSessionId(newSessionId);
     setInputMessage('');
 
-    if (canUseCloudSync && uid) {
+    if (canUseCloudSync && uid && !tempChatMode) {
       setIsCloudSyncing(true);
       await pushSessionToFirestore(uid, newSession);
       setIsCloudSyncing(false);
     }
+  };
+
+  const handleBranchChatFromMessage = (msgId: string) => {
+    if (!activeSession) return;
+    const idx = activeSession.messages.findIndex(m => m.id === msgId);
+    if (idx < 0) return;
+    const branchMessages = activeSession.messages.slice(0, idx + 1).map((m, i) => ({
+      ...m,
+      id: sanitizeId(`msg_br_${Date.now()}_${i}`, 'msg'),
+      seq: i,
+    }));
+    const newSessionId = sanitizeId(`session_br_${Date.now()}`, 'session');
+    const branchSession: ChatSession = {
+      id: newSessionId,
+      title: `Branch · ${sanitizeTitle(activeSession.title).slice(0, 32)}`,
+      updatedAt: Date.now(),
+      messages: branchMessages,
+    };
+    updateSessions(prev => [branchSession, ...prev]);
+    setActiveSessionId(newSessionId);
+  };
+
+  const togglePinMessage = (msgId: string) => {
+    setPinnedMsgIds(prev =>
+      prev.includes(msgId) ? prev.filter(id => id !== msgId) : [msgId, ...prev]
+    );
+  };
+
+  const handleOpenInCanvas = (text: string, titleHint?: string) => {
+    const cleanTitle = (titleHint || activeSession?.title || 'NeXuS Draft').slice(0, 60);
+    setCanvasTitle(cleanTitle);
+    setCanvasContent(text);
+    setCanvasOpen(true);
+  };
+
+  const handleToggleFeedback = (msgId: string, vote: 'up' | 'down') => {
+    setMsgFeedback(prev => {
+      const next = { ...prev };
+      if (next[msgId] === vote) delete next[msgId];
+      else next[msgId] = vote;
+      return next;
+    });
+  };
+
+  const handleSaveCustomPersona = () => {
+    const name = newPersonaName.trim();
+    const instruction = newPersonaInstruction.trim();
+    if (!name || !instruction) return;
+    const created: SavedPersona = {
+      id: `persona_${Date.now()}`,
+      name: name.slice(0, 40),
+      shortDesc: instruction.slice(0, 48),
+      instruction: instruction.slice(0, 800),
+    };
+    setCustomPersonas(prev => [created, ...prev]);
+    setActivePersonaId(created.id);
+    setNewPersonaName('');
+    setNewPersonaInstruction('');
   };
 
   const handleDeleteSession = async (sessionId: string, e: React.MouseEvent) => {
@@ -1505,6 +1958,95 @@ export default function AILab({
     URL.revokeObjectURL(url);
   };
 
+  // Respond to Command Palette Clear Chat & Export Notes events
+  useEffect(() => {
+    const onClearActive = () => {
+      void handleNewChat();
+    };
+    const onExportActive = () => {
+      handleExportActiveChat();
+    };
+    window.addEventListener('nexus-clear-active-chat', onClearActive);
+    window.addEventListener('nexus-export-active-chat', onExportActive);
+    return () => {
+      window.removeEventListener('nexus-clear-active-chat', onClearActive);
+      window.removeEventListener('nexus-export-active-chat', onExportActive);
+    };
+  });
+
+  // Side-by-Side Response Compare: Fast (1.0) vs Enhanced (4.5)
+  const handleCompareResponse = async (promptText: string) => {
+    const cleanPrompt = promptText.replace(/\n\n\[Attachments:[^\]]+\]$/, '').trim();
+    if (!cleanPrompt || !isOnline) return;
+    setCompareState({
+      open: true,
+      loading: true,
+      prompt: cleanPrompt,
+      fastText: '',
+      deepText: '',
+      fastError: '',
+      deepError: '',
+    });
+    const langObj = CONVERSATION_LANGUAGES.find(l => l.code === chatLang);
+    const runOne = async (level: number) => {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: cleanPrompt,
+          history: [],
+          stream: false,
+          thinkingLevelNum: level,
+          safeMode: Boolean(ageProfile?.ageGroup === 'under18' && ageProfile?.safeModeEnabled),
+          ...(langObj?.instruction ? { systemInstruction: langObj.instruction } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      return String(data?.reply || data?.text || 'No response returned.');
+    };
+    const [fastRes, deepRes] = await Promise.allSettled([runOne(1.0), runOne(4.5)]);
+    setCompareState(prev => ({
+      ...prev,
+      loading: false,
+      fastText: fastRes.status === 'fulfilled' ? fastRes.value : '',
+      fastError: fastRes.status === 'rejected' ? String(fastRes.reason?.message || 'Failed') : '',
+      deepText: deepRes.status === 'fulfilled' ? deepRes.value : '',
+      deepError: deepRes.status === 'rejected' ? String(deepRes.reason?.message || 'Failed') : '',
+    }));
+  };
+
+  const handleExportCard = async (msg: ChatMessage) => {
+    const ok = await exportNexusShareCard({
+      title: activeSession?.title || 'NeXuS Session',
+      bodyText: msg.text.replace(/```[\s\S]*?```/g, '[Code snippet included]').slice(0, 420),
+      imageDataUrl: msg.imageDataUrl,
+      subtitle: msg.imageDataUrl ? 'VISUAL VAULT · FLUX.1 CARD' : 'OMNI AI STUDIO · INSIGHT CARD',
+    });
+    setCardNotice(ok ? 'PNG Session Card saved!' : 'Could not render card.');
+    setTimeout(() => setCardNotice(null), 2200);
+  };
+
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const handleQuickExportMessage = async (msg: ChatMessage, format: DocumentFormat) => {
+    const key = `${msg.id}_${format}`;
+    setExportingKey(key);
+    try {
+      const fallbackTitle = activeSession?.title || 'NeXuS Document';
+      const title = extractDocumentTitle(msg.text, fallbackTitle);
+      const filename = buildDocumentFilename(title, format);
+      const blob = await buildDocumentBlob(format, title, msg.text);
+      triggerBlobDownload(blob, filename);
+      setCardNotice(`Saved ${filename}`);
+      setTimeout(() => setCardNotice(null), 2400);
+    } catch (err) {
+      setCardNotice(err instanceof Error ? `Export failed: ${err.message}` : 'Export failed.');
+      setTimeout(() => setCardNotice(null), 2600);
+    } finally {
+      setExportingKey(null);
+    }
+  };
+
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []).slice(0, 3 - attachments.length);
     e.target.value = '';
@@ -1556,7 +2098,7 @@ export default function AILab({
         );
 
         const safeChatId = sanitizeId(sessionId, 'session');
-        if (canUseCloudSync && uid && remoteSessionIdsRef.current.has(safeChatId)) {
+        if (canUseCloudSync && uid && !tempChatMode && remoteSessionIdsRef.current.has(safeChatId)) {
           try {
             await updateDoc(doc(db, 'users', uid, 'chats', safeChatId), {
               title: expertTitle,
@@ -1593,28 +2135,62 @@ export default function AILab({
   const handleGenerateNanoBanana = async (
     e?: React.FormEvent,
     overridePrompt?: string,
-    forcedAttachments?: PendingAttachment[]
+    forcedAttachments?: PendingAttachment[],
+    overrideAspectRatio?: '1:1' | '16:9' | '9:16' | '4:3'
   ) => {
     if (e) e.preventDefault();
     if (isTimeLocked) {
       onOpenParentalControls?.();
       return;
     }
-    const prompt = (overridePrompt ?? inputMessage).trim();
-    if (!prompt || isGeneratingImage || isLoading || !activeSession) return;
+    const rawUserPrompt = (overridePrompt ?? inputMessage).trim();
+    if (!rawUserPrompt || isGeneratingImage || isLoading || !activeSession) return;
+
+    // Free-Tier Quota Guard: gracefully switch to prompt-copy fallback if daily soft cap hit
+    const isCloudflareTarget =
+      nanoModel === 'cloudflare-flux' ||
+      nanoModel === 'cloudflare-lightning' ||
+      nanoModel === 'cloudflare-sdxl';
+    if (isImageQuotaReached() && isCloudflareTarget) {
+      const forged = forgeStudioImagePrompt(rawUserPrompt, 'cinematic');
+      setQuotaFallbackPrompt(forged);
+      return;
+    }
+    setQuotaFallbackPrompt(null);
+
+    const activeAspect = overrideAspectRatio || nanoAspectRatio;
+    const prompt = promptForgeEnabled
+      ? forgeStudioImagePrompt(rawUserPrompt, isCloudflareTarget ? 'cinematic' : 'mineral')
+      : rawUserPrompt;
 
     setInputMessage('');
     const currentAttachments = forcedAttachments ?? [...attachments];
     setAttachments([]);
     setShowStickerTray(false);
+    setActiveThinkingMode('image');
+    window.dispatchEvent(new CustomEvent('nexus-mineral-mood', { detail: 'violet' }));
 
     const refImage = currentAttachments.find(a => a.mimeType.startsWith('image/'));
     const userMsgId = sanitizeId(`msg_u_${Date.now()}`, 'msg');
     const userSeq = activeSession.messages.length;
     const isFreeEngine = nanoModel === 'free-animator';
+    const isCloudflareEngine =
+      nanoModel === 'cloudflare-flux' ||
+      nanoModel === 'cloudflare-lightning' ||
+      nanoModel === 'cloudflare-sdxl';
+    const cfModelIdMap: Record<string, string> = {
+      'cloudflare-flux': '@cf/black-forest-labs/flux-1-schnell',
+      'cloudflare-lightning': '@cf/bytedance/stable-diffusion-xl-lightning',
+      'cloudflare-sdxl': '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+    };
+    const displayEngineLabel = isFreeEngine
+      ? 'NeXuS Animator'
+      : isCloudflareEngine
+        ? 'Cloudflare HD'
+        : 'NeXuS HD Image';
     const displayUserText = refImage
       ? `[Image Edit · ${refImage.name}] ${prompt}`
-      : `[${isFreeEngine ? 'Free AI Animator' : 'Nano Banana Image'}] ${prompt}`;
+      : `[${displayEngineLabel}] ${prompt}`;
 
     const newUserMsg: ChatMessage = {
       id: userMsgId,
@@ -1655,35 +2231,43 @@ export default function AILab({
 
     setIsGeneratingImage(true);
     try {
-      const endpoint = isFreeEngine
-        ? refImage
-          ? '/api/free/edit-image'
-          : '/api/free/generate-image'
-        : '/api/generate-image';
+      const endpoint = isCloudflareEngine
+        ? '/api/cloudflare/generate-image'
+        : isFreeEngine
+          ? refImage
+            ? '/api/free/edit-image'
+            : '/api/free/generate-image'
+          : '/api/generate-image';
 
-      const payload = isFreeEngine
-        ? refImage
-          ? {
-              editPrompt: prompt,
-              aspectRatio: nanoAspectRatio,
-              referenceImageBase64: refImage.data,
-              referenceMimeType: refImage.mimeType,
-              animationMood: 'Living Anime Motion',
-            }
+      const payload = isCloudflareEngine
+        ? {
+            prompt,
+            model: cfModelIdMap[nanoModel],
+            aspectRatio: activeAspect,
+          }
+        : isFreeEngine
+          ? refImage
+            ? {
+                editPrompt: prompt,
+                aspectRatio: activeAspect,
+                referenceImageBase64: refImage.data,
+                referenceMimeType: refImage.mimeType,
+                animationMood: 'Living Anime Motion',
+              }
+            : {
+                prompt,
+                aspectRatio: activeAspect,
+                style: '3D Cinematic Animation',
+                animationMood: 'Living Anime Motion',
+              }
           : {
               prompt,
-              aspectRatio: nanoAspectRatio,
-              style: '3D Cinematic Animation',
-              animationMood: 'Living Anime Motion',
-            }
-        : {
-            prompt,
-            model: nanoModel,
-            aspectRatio: nanoAspectRatio,
-            imageSize: '1K',
-            referenceImageBase64: refImage?.data,
-            referenceMimeType: refImage?.mimeType,
-          };
+              model: nanoModel,
+              aspectRatio: activeAspect,
+              imageSize: '1K',
+              referenceImageBase64: refImage?.data,
+              referenceMimeType: refImage?.mimeType,
+            };
 
       let res = await fetch(endpoint, {
         method: 'POST',
@@ -1693,8 +2277,8 @@ export default function AILab({
       let data = await res.json();
       let usedFreeFallback = false;
 
-      // If a paid Nano Banana model requires a billing-enabled key, automatically fall back to Free AI Animator ($0)
-      if (!res.ok && !isFreeEngine && (res.status === 429 || /billing|quota|paid/i.test(String(data?.error || '')))) {
+      // If a paid image model requires a billing-enabled key, automatically fall back to Free Animator ($0)
+      if (!res.ok && !isFreeEngine && !isCloudflareEngine && (res.status === 429 || /billing|quota|paid/i.test(String(data?.error || '')))) {
         const fbEndpoint = refImage ? '/api/free/edit-image' : '/api/free/generate-image';
         const fbPayload = refImage
           ? {
@@ -1729,9 +2313,15 @@ export default function AILab({
         : refImage
           ? `Edited artwork for: "${prompt}".`
           : `Created artwork for: "${prompt}".`;
-      const modelText = usedFreeFallback
-        ? `${baseCaption} (Generated with Free AI Animator $0)`
-        : baseCaption;
+      const providerNote =
+        typeof data?.note === 'string' && data.note.trim()
+          ? ` (${data.note.trim()})`
+          : data?.provider === 'cloudflare'
+            ? ' (Generated via Cloudflare Workers AI)'
+            : usedFreeFallback
+              ? ' (Generated with NeXuS Built-in Animator)'
+              : '';
+      const modelText = `${baseCaption}${providerNote}`;
 
       const newModelMsg: ChatMessage = {
         id: modelMsgId,
@@ -1740,6 +2330,7 @@ export default function AILab({
         timestamp: Date.now(),
         seq: userSeq + 1,
         imageDataUrl: data.imageDataUrl,
+        imagePrompt: rawUserPrompt,
       };
 
       updateSessions(prev =>
@@ -1751,14 +2342,16 @@ export default function AILab({
       );
 
       if (data.imageDataUrl) {
+        incrementImageUsage();
+        window.dispatchEvent(new CustomEvent('nexus-mineral-mood', { detail: 'gold' }));
         void saveMediaToLibrary({
           id: modelMsgId,
           kind: 'image',
-          title: prompt.slice(0, 70),
+          title: rawUserPrompt.slice(0, 70),
           prompt,
           src: data.imageDataUrl,
           mimeType: data.mimeType || 'image/png',
-          aspectRatio: nanoAspectRatio,
+          aspectRatio: activeAspect,
           model: isFreeEngine ? 'Free AI Animator' : nanoModel,
         });
       }
@@ -1767,7 +2360,7 @@ export default function AILab({
         void generateAndApplyExpertTitle(activeSession.id, prompt, modelText);
       }
 
-      if (canUseCloudSync && uid) {
+      if (canUseCloudSync && uid && !tempChatMode) {
         const batch = writeBatch(db);
         const chatRef = doc(db, 'users', uid, 'chats', targetSessionId);
         if (!remoteSessionIdsRef.current.has(targetSessionId)) {
@@ -1828,6 +2421,7 @@ export default function AILab({
     currentTitle,
     isFirstUserMessage,
     turnAttachments = [],
+    documentIntent = null,
   }: {
     sessionId: string;
     priorMessages: ChatMessage[];
@@ -1836,6 +2430,7 @@ export default function AILab({
     currentTitle: string;
     isFirstUserMessage: boolean;
     turnAttachments?: PendingAttachment[];
+    documentIntent?: DocumentIntent | null;
   }) => {
     const targetSessionId = sanitizeId(sessionId, 'session');
 
@@ -1866,7 +2461,32 @@ export default function AILab({
       const activeAgents = agentSlots.slice(0, agenticMode ? activeAgentCount : 1);
       const useMultiAgentEndpoint =
         agenticMode && (activeAgents.length >= 2 || activeAgents.some(a => a.provider !== 'nexus' && Boolean(a.apiKey.trim())));
-      const customRulePrompt = buildCustomInstructionPrompt(customRules, systemConnectors);
+      const allPersonas = [...BUILTIN_PERSONAS, ...customPersonas];
+      const selectedPersona = allPersonas.find(p => p.id === activePersonaId);
+      const baseCustomRulePrompt = buildCustomInstructionPrompt(customRules, systemConnectors);
+      const encryptedMemoryBlock = tempChatMode ? '' : await buildActiveMemoryPromptBlock(uid);
+      const activeLangDef = CONVERSATION_LANGUAGES.find(l => l.code === chatLang);
+      const docPromptInstr = documentIntent ? buildDocumentPromptInstruction(documentIntent.format) : '';
+      const activeBotBlock = activeBot
+        ? `Active NeXuS Bot Identity: ${activeBot.name} — ${activeBot.role}.\n${activeBot.instructions}`
+        : '';
+      const customRulePrompt = [
+        activeBotBlock,
+        selectedPersona?.instruction,
+        activeLangDef?.instruction || '',
+        docPromptInstr,
+        encryptedMemoryBlock,
+        baseCustomRulePrompt,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      // Sync mineral face glow softly with the active task (amber thinking, sapphire coding, gold document)
+      const detectedMode = documentIntent ? 'document' : detectThinkingMode(userPromptText, false);
+      setActiveThinkingMode(detectedMode);
+      window.dispatchEvent(
+        new CustomEvent('nexus-mineral-mood', { detail: getMoodForThinkingMode(detectedMode) })
+      );
 
       const modelMsgId = sanitizeId(`msg_m_${Date.now()}`, 'msg');
       const modelSeq = userSeq + 1;
@@ -1937,6 +2557,7 @@ export default function AILab({
             message: userPromptText,
             history,
             stream: true,
+            thinkingLevelNum,
             webSearch: webSearchEnabled,
             agenticMode: agenticMode || Boolean(activeAgents[0]?.apiKey?.trim()),
             safeMode: Boolean(ageProfile?.ageGroup === 'under18' && ageProfile?.safeModeEnabled),
@@ -2099,7 +2720,31 @@ export default function AILab({
         );
       }
 
-      if (canUseCloudSync && uid) {
+      if (documentIntent && modelReplyText) {
+        try {
+          const { meta } = await createDocumentMetaAndBlob(
+            documentIntent.format,
+            documentIntent.titleHint || currentTitle,
+            modelReplyText
+          );
+          updateSessions(prev =>
+            prev.map(session => {
+              if (session.id !== sessionId) return session;
+              return {
+                ...session,
+                updatedAt: Date.now(),
+                messages: session.messages.map(m =>
+                  m.id === modelMsgId ? { ...m, generatedDoc: meta } : m
+                ),
+              };
+            })
+          );
+        } catch (docErr) {
+          console.warn('Client document generation warning:', docErr);
+        }
+      }
+
+      if (canUseCloudSync && uid && !tempChatMode) {
         const msgPath = `users/${uid}/chats/${targetSessionId}/messages/${modelMsgId}`;
         try {
           setIsCloudSyncing(true);
@@ -2130,6 +2775,18 @@ export default function AILab({
 
       if (isFirstUserMessage) {
         void generateAndApplyExpertTitle(sessionId, userPromptText, modelReplyText);
+      }
+
+      if (modelReplyText) {
+        incrementTextUsage();
+        const nextMood = /```/.test(modelReplyText)
+          ? 'sapphire'
+          : webSearchEnabled
+            ? 'obsidian'
+            : /\b(congrat|awesome|celebrat|brilliant|milestone|well done)\b/i.test(modelReplyText)
+              ? 'gold'
+              : 'serene';
+        window.dispatchEvent(new CustomEvent('nexus-mineral-mood', { detail: nextMood }));
       }
 
       if (voiceSettings.autoSpeak && modelReplyText) {
@@ -2170,6 +2827,141 @@ export default function AILab({
     const currentAttachments = forcedAttachments ?? [...attachments];
     if ((!rawPrompt.trim() && currentAttachments.length === 0) || isLoading || isGeneratingImage || !activeSession) return;
 
+    // Smart Slash Commands (/img, /music, /code, /fix, /sum, /quiz)
+    const parsedSlash = parseSlashCommand(rawPrompt);
+    if (parsedSlash.command === '/img') {
+      const imgQuery = parsedSlash.argument || 'Sculpted marble and lapis lazuli futuristic sanctuary';
+      setShowNanoBanana(true);
+      await handleGenerateNanoBanana(undefined, imgQuery, currentAttachments);
+      return;
+    }
+
+    if (parsedSlash.command === '/music') {
+      const musicPrompt =
+        parsedSlash.argument || 'Dreamy ambient synthwave track with glowing gold synth pads and crisp drums';
+      setInputMessage('');
+      setShowStickerTray(false);
+      const targetSessionId = activeSession.id;
+      const userMsgId = sanitizeId(`msg_u_${Date.now()}`, 'msg');
+      const modelMsgId = sanitizeId(`msg_music_${Date.now() + 1}`, 'msg');
+      const userSeq = activeSession.messages.length;
+
+      const userMusicMsg: ChatMessage = {
+        id: userMsgId,
+        role: 'user',
+        text: `/music ${musicPrompt}`,
+        timestamp: Date.now(),
+        seq: userSeq,
+      };
+      const pendingMusicMsg: ChatMessage = {
+        id: modelMsgId,
+        role: 'model',
+        text: `Composing track for: **${musicPrompt}**`,
+        timestamp: Date.now() + 1,
+        seq: userSeq + 1,
+        sunoPending: true,
+        sunoStatus: 'PENDING',
+      };
+
+      updateSessions(prev =>
+        prev.map(session =>
+          session.id === targetSessionId
+            ? {
+                ...session,
+                title:
+                  session.messages.filter(m => m.role === 'user').length === 0
+                    ? summarizeLocalIdeaTitle(`Music: ${musicPrompt}`)
+                    : session.title,
+                updatedAt: Date.now(),
+                messages: [...session.messages, userMusicMsg, pendingMusicMsg],
+              }
+            : session
+        )
+      );
+
+      window.dispatchEvent(new CustomEvent('nexus-mineral-mood', { detail: 'violet' }));
+
+      const updateMusicMsg = (patch: Partial<ChatMessage>) => {
+        updateSessions(prev =>
+          prev.map(session =>
+            session.id === targetSessionId
+              ? {
+                  ...session,
+                  updatedAt: Date.now(),
+                  messages: session.messages.map(m =>
+                    m.id === modelMsgId ? { ...m, ...patch } : m
+                  ),
+                }
+              : session
+          )
+        );
+      };
+
+      try {
+        const started = await startSunoGeneration({
+          prompt: musicPrompt,
+          model: 'V6',
+        });
+        updateMusicMsg({ sunoTaskId: started.taskId, sunoStatus: started.status || 'PENDING' });
+
+        const startedAt = Date.now();
+        const runPoll = async () => {
+          if (Date.now() - startedAt > 180_000) {
+            updateMusicMsg({
+              sunoPending: false,
+              sunoError: 'Generation timed out. Check the Music tab or try again.',
+            });
+            return;
+          }
+          try {
+            const statusRes = await pollSunoStatus(started.taskId);
+            if (statusRes.tracks.length > 0) {
+              saveTracksToMusicVault(statusRes.tracks);
+            }
+            if (isSunoErrorStatus(statusRes.status)) {
+              updateMusicMsg({
+                sunoPending: false,
+                sunoStatus: statusRes.status,
+                sunoError: statusRes.error || `Music generation ended (${statusRes.status}).`,
+              });
+              return;
+            }
+            if (isSunoTerminalStatus(statusRes.status)) {
+              updateMusicMsg({
+                sunoPending: false,
+                sunoStatus: statusRes.status,
+                sunoTracks: statusRes.tracks,
+                text: `Your track${statusRes.tracks.length > 1 ? 's are' : ' is'} ready! Play or download below — SunoAPI.org retains generated audio temporarily.`,
+              });
+              return;
+            }
+            updateMusicMsg({
+              sunoStatus: statusRes.status,
+              ...(statusRes.tracks.length > 0 ? { sunoTracks: statusRes.tracks } : {}),
+            });
+            const timerId = window.setTimeout(() => void runPoll(), 3500);
+            sunoPollTimersRef.current.push(timerId);
+          } catch (pollErr: any) {
+            updateMusicMsg({
+              sunoPending: false,
+              sunoError: pollErr?.message || 'Unable to poll track status.',
+            });
+          }
+        };
+
+        const initTimer = window.setTimeout(() => void runPoll(), 3000);
+        sunoPollTimersRef.current.push(initTimer);
+      } catch (err: any) {
+        updateMusicMsg({
+          sunoPending: false,
+          sunoError:
+            err?.message ||
+            'Could not start music generation. Ensure SUNOAPI_KEY is configured in server secrets.',
+        });
+      }
+      return;
+    }
+
     // Auto-route natural-language image requests (e.g. "generate an image of...", "/image ...") directly in Omni Lab
     const autoImgPrompt = extractAutoImagePrompt(rawPrompt);
     if (autoImgPrompt) {
@@ -2177,7 +2969,8 @@ export default function AILab({
       return;
     }
 
-    const userText = rawPrompt.trim() || `Analyze attached file(s): ${currentAttachments.map(a => a.name).join(', ')}`;
+    const effectivePrompt = parsedSlash.command ? parsedSlash.rewrittenPrompt : rawPrompt;
+    const userText = effectivePrompt.trim() || `Analyze attached file(s): ${currentAttachments.map(a => a.name).join(', ')}`;
     setInputMessage('');
     setAttachments([]);
     setShowStickerTray(false);
@@ -2221,8 +3014,8 @@ export default function AILab({
       })
     );
 
-    // Sync user message to Firestore if cloud sync is active
-    if (canUseCloudSync && uid) {
+    // Sync user message to Firestore if cloud sync is active (skipped in Temporary Chat mode)
+    if (canUseCloudSync && uid && !tempChatMode) {
       const chatPath = `users/${uid}/chats/${targetSessionId}`;
       try {
         setIsCloudSyncing(true);
@@ -2262,6 +3055,8 @@ export default function AILab({
       }
     }
 
+    const detectedDocIntent = detectDocumentIntent(userText);
+
     await runChatCompletionTurn({
       sessionId: activeSession.id,
       priorMessages,
@@ -2270,6 +3065,7 @@ export default function AILab({
       currentTitle: computedTitle,
       isFirstUserMessage,
       turnAttachments: currentAttachments,
+      documentIntent: detectedDocIntent,
     });
   };
 
@@ -2314,7 +3110,7 @@ export default function AILab({
       )
     );
 
-    if (canUseCloudSync && uid && remoteSessionIdsRef.current.has(targetSessionId)) {
+    if (canUseCloudSync && uid && !tempChatMode && remoteSessionIdsRef.current.has(targetSessionId)) {
       const chatPath = `users/${uid}/chats/${targetSessionId}`;
       try {
         setIsCloudSyncing(true);
@@ -2382,7 +3178,7 @@ export default function AILab({
       )
     );
 
-    if (canUseCloudSync && uid && remoteSessionIdsRef.current.has(targetSessionId)) {
+    if (canUseCloudSync && uid && !tempChatMode && remoteSessionIdsRef.current.has(targetSessionId)) {
       const chatPath = `users/${uid}/chats/${targetSessionId}`;
       try {
         setIsCloudSyncing(true);
@@ -2681,7 +3477,9 @@ export default function AILab({
                 {activeSession?.title || 'New Conversation'}
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono flex items-center gap-2">
-                <span className="truncate">NeXuS Omni Assistant</span>
+                <span className="truncate">
+                  {tempChatMode ? 'Temporary Chat (Not Saved)' : 'NeXuS Omni Assistant'}
+                </span>
                 {ageProfile?.ageGroup === 'under18' && (
                   <span className="text-amber-600 dark:text-amber-300 flex items-center gap-1 shrink-0">
                     · <Clock className="w-3 h-3" /> {inBedtimeLock ? 'Curfew' : formatCountdown(remainingSeconds)}
@@ -2691,184 +3489,34 @@ export default function AILab({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 overflow-x-auto max-w-full pb-0.5 sm:pb-0">
-            {/* Agentic Multi-AI Arena Button (1 to 4 AI Agents Side-by-Side) */}
-            <button
-              type="button"
-              id="chat-agentic-btn"
-              onClick={() => setShowAgenticModal(true)}
-              title="Connect 1 to 4 AI APIs & compare answers left and right side-by-side"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
-                agenticMode
-                  ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white border-purple-500 shadow'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Cpu className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">
-                {agenticMode ? `Agentic · ${activeAgentCount} AIs` : 'Agentic'}
-              </span>
-            </button>
-
-            {/* Customize NeXuS Button (Chat Box Rules, Bubbles + Upload, 13 Backgrounds, 40 Filters, System Connector) */}
-            <button
-              type="button"
-              onClick={() => {
-                setCustomizeInitialTab('rules');
-                setShowCustomizeModal(true);
-              }}
-              title="Customize NeXuS AI rules, custom bubbles, 13 backgrounds, 40 filters & External Systems"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
-                customRules.some(r => r.active) || systemConnectors.some(s => s.active) || selectedBubbleFrameId !== 'none' || selectedBgId !== 'default' || selectedFilterId !== 'none'
-                  ? 'bg-gradient-to-r from-indigo-600 to-cyan-600 text-white border-indigo-500 shadow'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Customize</span>
-              {(customRules.filter(r => r.active).length + systemConnectors.filter(s => s.active).length) > 0 && (
-                <span className="px-1 py-0.2 rounded bg-white/25 text-[10px] font-mono">
-                  {customRules.filter(r => r.active).length + systemConnectors.filter(s => s.active).length}
-                </span>
-              )}
-            </button>
-
-            {/* Quick System Connector Shortcut Button */}
-            <button
-              type="button"
-              onClick={() => {
-                setCustomizeInitialTab('systems');
-                setShowCustomizeModal(true);
-              }}
-              title="Connect or edit external systems (APIs / Webhooks / Automation)"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
-                systemConnectors.some(s => s.active)
-                  ? 'bg-emerald-600 text-white border-emerald-500 shadow'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Plug className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">
-                Systems{systemConnectors.filter(s => s.active).length > 0 ? ` (${systemConnectors.filter(s => s.active).length})` : ''}
-              </span>
-            </button>
-
-            {/* Theme & Bubble Lab Toggle */}
-            <button
-              type="button"
-              onClick={() => setShowThemeLab(prev => !prev)}
-              title="Open Chat Theme & Multi-Bubble Lab"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer ${
-                showThemeLab
-                  ? 'bg-indigo-600 text-white border-indigo-500'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Palette className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Theme Lab</span>
-            </button>
-
-            {/* NeXuLa Hand HUD (OpenCV / Webcam App-Wide & Chat Mover) */}
-            <button
-              type="button"
-              onClick={toggleJarvisHud}
-              title="Open NeXuLa Hand Gesture HUD (Move chats & control all NeXuS features)"
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
-                jarvisHudOpen
-                  ? 'bg-gradient-to-r from-cyan-600 to-indigo-600 text-white border-cyan-400 shadow'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Hand className={`w-3.5 h-3.5 ${jarvisHudOpen ? 'text-cyan-200' : 'text-cyan-500'}`} />
-              <span className="hidden sm:inline">NeXuLa Hand</span>
-            </button>
-
-            {/* Live Web Search Toggle */}
-            <button
-              type="button"
-              onClick={() => setWebSearchEnabled(prev => !prev)}
-              title={webSearchEnabled ? 'Live Web Search ON' : 'Live Web Search OFF'}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer ${
-                webSearchEnabled
-                  ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-700 dark:text-cyan-200'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              <Globe className={`w-3.5 h-3.5 ${webSearchEnabled ? 'text-cyan-600 dark:text-cyan-300' : ''}`} />
-              <span className="hidden lg:inline">Web</span>
-            </button>
-
-            {/* Export Active Chat Markdown */}
-            <button
-              type="button"
-              onClick={handleExportActiveChat}
-              title="Export current chat as Markdown (.md)"
-              className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/70 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-            </button>
-
-            {/* Voice Studio Picker */}
-            <button
-              type="button"
-              onClick={() => setIsVoiceModalOpen(true)}
-              title="Open NeXuS Voice Studio (Male & Female Voices)"
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold transition-all cursor-pointer"
-            >
-              <AudioLines className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-              <span className="hidden sm:inline">{voiceSettings.voiceName}</span>
-            </button>
-
-            {/* Quick Auto-Speak Toggle */}
-            <button
-              type="button"
-              onClick={() => {
-                if (playingMsgId) stopAudioPlayback();
-                setVoiceSettings(prev => ({ ...prev, autoSpeak: !prev.autoSpeak }));
-              }}
-              title={voiceSettings.autoSpeak ? 'Auto-Speak ON' : 'Auto-Speak OFF'}
-              className={`p-1.5 rounded-lg border transition-all cursor-pointer ${
-                voiceSettings.autoSpeak
-                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {voiceSettings.autoSpeak ? (
-                <Volume2 className="w-3.5 h-3.5" />
-              ) : (
-                <VolumeX className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            {/* Connectivity / Sync Indicator */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Compact Status Badge */}
             {!isOnline ? (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-semibold">
+              <div className="flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-semibold">
                 <WifiOff className="w-3 h-3" />
-                <span className="hidden md:inline">Offline Mode</span>
+                <span className="hidden sm:inline">Offline</span>
               </div>
             ) : canUseCloudSync ? (
               <div
                 title={`All ${sessions.length} chats synced to ${firebaseUser?.email}`}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold max-w-[170px]"
+                className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold max-w-[140px]"
               >
                 {isCloudSyncing ? (
                   <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                 ) : (
                   <CheckCircle2 className="w-3 h-3 shrink-0" />
                 )}
-                <span className="hidden xl:inline truncate">
-                  {isCloudSyncing ? 'Syncing...' : `Synced · ${firebaseUser?.email}`}
-                </span>
+                <span className="truncate">{isCloudSyncing ? 'Syncing...' : 'Synced'}</span>
               </div>
             ) : !isCloudConnected ? (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
+              <div className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
                 <CloudOff className="w-3 h-3" />
-                <span className="hidden md:inline">Offline Cache</span>
+                <span>Cache</span>
               </div>
             ) : !firebaseUser ? (
               <button
                 onClick={onOpenSecurity}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold transition-all cursor-pointer"
+                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold transition-all cursor-pointer"
               >
                 <LogIn className="w-3 h-3" />
                 <span className="hidden sm:inline">Sign in</span>
@@ -2876,12 +3524,421 @@ export default function AILab({
             ) : (
               <button
                 onClick={onOpenSecurity}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold transition-all cursor-pointer"
+                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold transition-all cursor-pointer"
               >
                 <ShieldAlert className="w-3 h-3" />
-                <span className="hidden sm:inline">Verify Email</span>
+                <span className="hidden sm:inline">Verify</span>
               </button>
             )}
+
+            {/* Compact Thinking Level Button (1.0 → 5.5) */}
+            {(() => {
+              const tMeta = getThinkingLevelMeta(thinkingLevelNum);
+              return (
+                <div ref={thinkingPopoverRef} className="relative">
+                  <button
+                    type="button"
+                    id="chat-thinking-level-btn"
+                    onClick={() => setShowThinkingPopover(prev => !prev)}
+                    title={`Thinking Level ${thinkingLevelNum.toFixed(1)}/5.5 — ${tMeta.title}`}
+                    className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${tMeta.badgeClass}`}
+                  >
+                    <Brain className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-mono">{thinkingLevelNum.toFixed(1)}</span>
+                    <span className="hidden sm:inline">{tMeta.shortLabel}</span>
+                    <ChevronDown className="w-3 h-3 opacity-70 hidden sm:inline" />
+                  </button>
+
+                  {showThinkingPopover && (
+                    <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-72 rounded-2xl bg-white dark:bg-[#0d1425] border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <Brain className="w-4 h-4 text-indigo-500" />
+                            <span>Thinking Level</span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            {tMeta.title}
+                          </p>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-lg border font-mono font-bold text-xs ${tMeta.badgeClass}`}>
+                          {thinkingLevelNum.toFixed(1)} / 5.5
+                        </span>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <input
+                          type="range"
+                          min={THINKING_LEVEL_MIN}
+                          max={THINKING_LEVEL_MAX}
+                          step={THINKING_LEVEL_STEP}
+                          value={thinkingLevelNum}
+                          onChange={e => setThinkingLevelNum(clampThinkingLevel(Number(e.target.value)))}
+                          aria-label="Thinking Level from 1.0 to 5.5"
+                          className="w-full accent-indigo-600 cursor-pointer"
+                        />
+                        <div className="flex justify-between text-[10px] font-mono text-slate-400">
+                          <span>1.0 Fast</span>
+                          <span>2.5</span>
+                          <span>4.0</span>
+                          <span>5.5 Ultra</span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {THINKING_PRESETS.map(p => (
+                          <button
+                            key={p.value}
+                            type="button"
+                            onClick={() => setThinkingLevelNum(p.value)}
+                            className={`py-1.5 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                              thinkingLevelNum === p.value
+                                ? 'bg-indigo-600 text-white border-indigo-400 shadow-sm'
+                                : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                            }`}
+                          >
+                            {p.value.toFixed(1)}
+                          </button>
+                        ))}
+                      </div>
+
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {tMeta.description}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Compact Multi-Language Instant Flip Selector */}
+            <select
+              value={chatLang}
+              onChange={e => setChatLang(e.target.value as ConversationLangCode)}
+              aria-label="Response language"
+              title="Instant Response Language Flip"
+              className="hidden sm:block min-h-[38px] px-2 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer focus:outline-none focus:border-cyan-400"
+            >
+              {CONVERSATION_LANGUAGES.map(l => (
+                <option key={l.code} value={l.code}>
+                  {l.short}
+                </option>
+              ))}
+            </select>
+
+            {/* Single Clean 3-Dots Tools Menu Button (holds all hidden message box & chat actions!) */}
+            <div ref={chatToolsMenuRef} className="relative">
+              <button
+                type="button"
+                id="chat-top-more-btn"
+                onClick={() => setShowChatToolsMenu(prev => !prev)}
+                aria-label="Open chat tools menu"
+                title="All Chat & Message Tools"
+                className={`min-w-[38px] min-h-[38px] rounded-xl border flex items-center justify-center transition-all cursor-pointer ${
+                  showChatToolsMenu || showNanoBanana || webSearchEnabled || agenticMode
+                    ? 'bg-indigo-600 text-white border-indigo-400 shadow-md'
+                    : 'bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                }`}
+              >
+                <MoreVertical className="w-4 h-4" />
+              </button>
+
+              {showChatToolsMenu && (
+                <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-64 max-h-[75dvh] overflow-y-auto rounded-2xl bg-white dark:bg-[#0d1425] border border-slate-200 dark:border-slate-700 shadow-2xl p-1.5 space-y-0.5 text-xs">
+                  <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Message Box Tools
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      fileInputRef.current?.click();
+                    }}
+                    disabled={isLoading || isGeneratingImage || attachments.length >= 3}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer disabled:opacity-40"
+                  >
+                    <span className="flex items-center gap-2.5"><Paperclip className="w-4 h-4 text-slate-500" /> Attach File / Photo</span>
+                    {attachments.length > 0 && <span className="font-mono text-[10px] text-cyan-500">{attachments.length}/3</span>}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setShowNanoBanana(prev => !prev);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><ImagePlus className="w-4 h-4 text-amber-500" /> Image Create / Edit</span>
+                    <span className={`text-[10px] font-bold ${showNanoBanana ? 'text-amber-500' : 'text-slate-400'}`}>
+                      {showNanoBanana ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setShowStickerTray(prev => !prev);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><Smile className="w-4 h-4 text-indigo-400" /> Emojis &amp; Stickers</span>
+                    <span className="text-[10px] text-slate-400">{showStickerTray ? 'OPEN' : ''}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setWebSearchEnabled(prev => !prev);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><Globe className="w-4 h-4 text-cyan-500" /> Live Web Search</span>
+                    <span className={`text-[10px] font-bold ${webSearchEnabled ? 'text-cyan-500' : 'text-slate-400'}`}>
+                      {webSearchEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+                  <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Power Features &amp; Controls
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      window.dispatchEvent(new CustomEvent('nexus-open-age-verify'));
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><UserCheck className="w-4 h-4 text-emerald-500" /> Age Verification</span>
+                    <span className="text-[10px] text-slate-400">
+                      {ageProfile?.ageGroup === 'under18' ? '<18' : '18+'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setShowAgenticModal(true);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><Cpu className="w-4 h-4 text-purple-500" /> Multi-AI Arena</span>
+                    <span className="text-[10px] font-bold text-slate-400">{agenticMode ? `${activeAgentCount} AIs` : 'OFF'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setCustomizeInitialTab('rules');
+                      setShowCustomizeModal(true);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-4 h-4 text-purple-400" /> Customize &amp; Style
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setCustomizeInitialTab('systems');
+                      setShowCustomizeModal(true);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><Plug className="w-4 h-4 text-emerald-500" /> External Systems</span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {systemConnectors.filter(s => s.active).length || ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setShowThemeLab(prev => !prev);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <Palette className="w-4 h-4 text-pink-400" /> Theme &amp; Bubble Lab
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      toggleJarvisHud();
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><Hand className="w-4 h-4 text-cyan-400" /> NeXuLa Hand</span>
+                    <span className="text-[10px] font-bold text-slate-400">{jarvisHudOpen ? 'ON' : ''}</span>
+                  </button>
+
+                  <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setIsVoiceModalOpen(true);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5"><AudioLines className="w-4 h-4 text-cyan-500" /> Voice Studio</span>
+                    <span className="text-[10px] text-slate-400">{voiceSettings.voiceName}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (playingMsgId) stopAudioPlayback();
+                      setVoiceSettings(prev => ({ ...prev, autoSpeak: !prev.autoSpeak }));
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      {voiceSettings.autoSpeak ? <Volume2 className="w-4 h-4 text-emerald-500" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
+                      Auto-Speak Replies
+                    </span>
+                    <span className={`text-[10px] font-bold ${voiceSettings.autoSpeak ? 'text-emerald-500' : 'text-slate-400'}`}>
+                      {voiceSettings.autoSpeak ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      handleExportActiveChat();
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 text-slate-400" /> Export Chat (.md)
+                  </button>
+
+                  <div className="px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 space-y-1.5 my-1">
+                    <div className="flex items-center justify-between text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                      <span>LIVE BRAIN METER</span>
+                      <span className="font-mono text-cyan-500">
+                        {dailyQuota.imagesUsed}/{dailyQuota.dailyImageSoftCap} img
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all"
+                        style={{
+                          width: `${Math.min(100, Math.round((dailyQuota.imagesUsed / Math.max(1, dailyQuota.dailyImageSoftCap)) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowChatToolsMenu(false);
+                        window.dispatchEvent(new CustomEvent('nexus-open-privacy-vault'));
+                      }}
+                      className="w-full pt-1 flex items-center justify-between text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1">
+                        <ShieldCheck className="w-3 h-3" /> Protected by NeXuS Shield
+                      </span>
+                      <span>Vault →</span>
+                    </button>
+                  </div>
+
+                  {/* Mobile Language Flip inside 3-dots menu */}
+                  <div className="sm:hidden px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Language</span>
+                    <select
+                      value={chatLang}
+                      onChange={e => setChatLang(e.target.value as ConversationLangCode)}
+                      className="rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-bold text-slate-800 dark:text-slate-100"
+                    >
+                      {CONVERSATION_LANGUAGES.map(l => (
+                        <option key={l.code} value={l.code}>{l.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+                  <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Smart Workspace
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setTempChatMode(prev => !prev);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <EyeOff className={`w-4 h-4 ${tempChatMode ? 'text-amber-500' : 'text-slate-400'}`} />
+                      Temporary Chat
+                    </span>
+                    <span className={`text-[10px] font-bold ${tempChatMode ? 'text-amber-500' : 'text-slate-400'}`}>
+                      {tempChatMode ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setShowPersonasModal(true);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Sparkles className="w-4 h-4 text-indigo-400" />
+                      Custom Personas
+                    </span>
+                    <span className="text-[10px] text-slate-400 truncate max-w-[78px]">
+                      {[...BUILTIN_PERSONAS, ...customPersonas].find(p => p.id === activePersonaId)?.name || 'Standard'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      setShowPinnedModal(true);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Bookmark className="w-4 h-4 text-amber-400" />
+                      Pinned Answers
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">{pinnedMsgIds.length || ''}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChatToolsMenu(false);
+                      const lastModel = [...(activeSession?.messages || [])]
+                        .reverse()
+                        .find(m => m.role === 'model');
+                      handleOpenInCanvas(lastModel?.text || '', activeSession?.title);
+                    }}
+                    className="w-full min-h-[38px] px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 text-slate-800 dark:text-slate-100 font-semibold cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4 text-cyan-400" /> Open Canvas Draft
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -3311,6 +4368,100 @@ export default function AILab({
             style={filterInlineStyle}
             className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-4 transition-[filter] duration-300"
           >
+          {/* Active NeXuS Bot Mode Banner */}
+          {activeBot && (() => {
+            const themeMeta = BOT_THEME_META[activeBot.theme] || BOT_THEME_META['marble-gold'];
+            const capLabels = [
+              activeBot.capabilities.chat ? 'Chat' : null,
+              activeBot.capabilities.webCode ? 'Web/Code' : null,
+              activeBot.capabilities.imageFlux ? 'FLUX.1' : null,
+              activeBot.capabilities.music ? 'Music' : null,
+              activeBot.capabilities.fileExport ? 'Files' : null,
+            ].filter(Boolean) as string[];
+            const isFreshThread = !activeSession || activeSession.messages.length === 0;
+            return (
+              <div
+                className={`rounded-2xl border bg-gradient-to-r ${themeMeta.bannerClass} p-3 sm:p-3.5 space-y-2.5 shadow-sm`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-9 h-9 rounded-xl bg-white/85 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-lg shrink-0">
+                      {activeBot.icon}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                          {activeBot.name}
+                        </span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-400/40">
+                          Bot Mode
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                        {activeBot.role}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {onOpenBots && (
+                      <button
+                        type="button"
+                        onClick={onOpenBots}
+                        className="min-h-[30px] px-2.5 rounded-lg bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer hover:border-amber-400"
+                      >
+                        Switch
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        saveActiveBotId(null);
+                        setActiveBotId(null);
+                      }}
+                      className="min-h-[30px] px-2.5 rounded-lg bg-slate-900/10 dark:bg-white/10 hover:bg-rose-500/20 border border-slate-400/30 text-[11px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
+                    >
+                      Exit Bot
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {capLabels.map(lbl => (
+                    <span
+                      key={lbl}
+                      className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-white/70 dark:bg-slate-950/55 border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-300"
+                    >
+                      {lbl}
+                    </span>
+                  ))}
+                  {activeBot.capabilities.music && onOpenMusic && (
+                    <button
+                      type="button"
+                      onClick={onOpenMusic}
+                      className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-violet-500/15 border border-violet-400/40 text-violet-700 dark:text-violet-200 cursor-pointer flex items-center gap-1"
+                    >
+                      <Music className="w-3 h-3" />
+                      <span>Open Music Studio</span>
+                    </button>
+                  )}
+                </div>
+                {isFreshThread && activeBot.starterPrompts.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {activeBot.starterPrompts.map(sp => (
+                      <button
+                        key={sp}
+                        type="button"
+                        onClick={() => void dispatchChatPrompt(sp)}
+                        className="px-2.5 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/85 hover:bg-amber-500/15 border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-800 dark:text-slate-100 cursor-pointer text-left transition-colors"
+                      >
+                        {sp}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {isLoadingMessages && (!activeSession?.messages || activeSession.messages.length === 0) && (
             <div className="flex items-center justify-center py-8 text-xs text-slate-500 dark:text-slate-400 gap-2">
               <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
@@ -3648,19 +4799,55 @@ export default function AILab({
                       )}
 
                       {msg.imageDataUrl && (
-                        <div className="mb-2.5 space-y-1.5">
+                        <div className="mb-2.5 space-y-2">
                           <img
                             src={msg.imageDataUrl}
                             alt="Generated visual output"
                             className="rounded-xl max-h-80 w-auto border border-slate-300 dark:border-slate-700/80 shadow-lg"
                           />
-                          <a
-                            href={msg.imageDataUrl}
-                            download={`nexus_visual_${msg.id}.${msg.imageDataUrl.includes('svg') ? 'svg' : 'png'}`}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold underline"
-                          >
-                            <Download className="w-3 h-3" /> Save Image
-                          </a>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <a
+                              href={msg.imageDataUrl}
+                              download={`nexus_visual_${msg.id}.${msg.imageDataUrl.includes('svg') ? 'svg' : 'png'}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-500/15 hover:bg-slate-500/25 text-[11px] font-semibold"
+                            >
+                              <Download className="w-3 h-3" /> Save Image
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => void handleExportCard(msg)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-[11px] font-semibold cursor-pointer"
+                            >
+                              <Share2 className="w-3 h-3" /> Share Card
+                            </button>
+                          </div>
+                          {/* In-Chat Image Remix Chips */}
+                          <div className="flex flex-wrap items-center gap-1">
+                            {IMAGE_REMIX_CHIPS.map(chip => (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                disabled={isGeneratingImage || isLoading}
+                                onClick={() => {
+                                  const base =
+                                    msg.imagePrompt ||
+                                    msg.text.replace(/\(Generated[^)]*\)/g, '').slice(0, 200).trim() ||
+                                    'Sculpted marble futuristic artwork';
+                                  const remixed = chip.apply(base);
+                                  setShowNanoBanana(true);
+                                  void handleGenerateNanoBanana(
+                                    undefined,
+                                    remixed,
+                                    [],
+                                    chip.aspectRatio
+                                  );
+                                }}
+                                className="px-2 py-0.5 rounded-md border border-current/20 bg-slate-500/10 hover:bg-cyan-500/20 text-[10px] font-bold cursor-pointer disabled:opacity-40 transition-colors"
+                              >
+                                {chip.label}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
 
@@ -3695,11 +4882,42 @@ export default function AILab({
                           </div>
                         </div>
                       ) : (
-                        <MarkdownMessage
-                          text={displayText}
-                          isUser={msg.role === 'user'}
-                          surfaceTone={msg.role === 'model' ? modelSurfaceTone : 'auto'}
-                        />
+                        <>
+                          <MarkdownMessage
+                            text={displayText}
+                            isUser={msg.role === 'user'}
+                            surfaceTone={msg.role === 'model' ? modelSurfaceTone : 'auto'}
+                          />
+                          {msg.role === 'model' && (() => {
+                            const htmlSnippet = extractRunnableHtmlSnippet(displayText);
+                            return htmlSnippet ? <InlineCodePreview html={htmlSnippet} /> : null;
+                          })()}
+                          {msg.role === 'model' && msg.generatedDoc && (
+                            <ChatDocumentCard docMeta={msg.generatedDoc} />
+                          )}
+                          {msg.role === 'model' && msg.sunoPending && (
+                            <div className="mt-2.5 space-y-1.5">
+                              <NexusThinkingStatus mode="music" compact />
+                              {msg.sunoStatus && (
+                                <div className="text-[10px] font-mono opacity-75">
+                                  Status: {msg.sunoStatus}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {msg.role === 'model' && msg.sunoError && (
+                            <div className="mt-2.5 rounded-xl border border-rose-400/45 bg-rose-500/15 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                              {msg.sunoError}
+                            </div>
+                          )}
+                          {msg.role === 'model' && msg.sunoTracks && msg.sunoTracks.length > 0 && (
+                            <div className="mt-3 space-y-2.5">
+                              {msg.sunoTracks.map(track => (
+                                <SunoAudioCard key={track.id} track={track} compact showRetentionNote />
+                              ))}
+                            </div>
+                          )}
+                        </>
                       )}
 
                       {systemAction && (() => {
@@ -3841,6 +5059,148 @@ export default function AILab({
                             <span>Reload</span>
                           </button>
                         )}
+
+                        {/* Modify Response Menu */}
+                        <div className="relative" data-modify-menu-root="true">
+                          <button
+                            type="button"
+                            onClick={() => setOpenModifyMenuFor(prev => (prev === msg.id ? null : msg.id))}
+                            disabled={isLoading}
+                            title="Modify response length, tone, or language"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer disabled:opacity-40"
+                          >
+                            <SlidersHorizontal className="w-3 h-3" />
+                            <span>Modify</span>
+                          </button>
+                          {openModifyMenuFor === msg.id && (
+                            <div className="absolute left-0 bottom-[calc(100%+6px)] z-40 w-48 rounded-xl bg-white dark:bg-[#0d1425] border border-slate-200 dark:border-slate-700 shadow-2xl p-1 space-y-0.5 text-[11px]">
+                              {MODIFY_RESPONSE_OPTIONS.map(opt => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenModifyMenuFor(null);
+                                    void dispatchChatPrompt(opt.prompt(msg.text.slice(0, 4000)));
+                                  }}
+                                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-indigo-500/15 text-slate-800 dark:text-slate-100 font-medium cursor-pointer"
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleOpenInCanvas(msg.text, activeSession?.title)}
+                          title="Open this answer in side-by-side Canvas editor"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>Canvas</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleBranchChatFromMessage(msg.id)}
+                          title="Branch into a new conversation from here"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-purple-600 dark:hover:text-purple-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                        >
+                          <GitBranch className="w-3 h-3" />
+                          <span className="hidden sm:inline">Branch</span>
+                        </button>
+
+                        {hasPrecedingUser && !msg.imageDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const prevUser = activeSession?.messages
+                                .slice(0, msgIndex)
+                                .reverse()
+                                .find(m => m.role === 'user');
+                              if (prevUser) void handleCompareResponse(prevUser.text);
+                            }}
+                            title="Compare Fast (1.0) vs Enhanced (4.5) response side-by-side"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                          >
+                            <Columns2 className="w-3 h-3" />
+                            <span className="hidden sm:inline">Compare</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => void handleExportCard(msg)}
+                          title="Export as shareable PNG Session Card"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-amber-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          <span className="hidden sm:inline">Card</span>
+                        </button>
+
+                        {/* Quick One-Tap Export Pills [PDF] [Word] [MD] for longer AI responses */}
+                        {!msg.imageDataUrl && !msg.generatedDoc && msg.text.length >= 200 && (
+                          <div className="inline-flex items-center gap-1 pl-1 ml-0.5 border-l border-slate-300/60 dark:border-slate-700/70">
+                            {([
+                              { fmt: 'pdf' as const, label: 'PDF' },
+                              { fmt: 'docx' as const, label: 'Word' },
+                              { fmt: 'md' as const, label: 'MD' },
+                            ]).map(opt => {
+                              const busy = exportingKey === `${msg.id}_${opt.fmt}`;
+                              return (
+                                <button
+                                  key={opt.fmt}
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleQuickExportMessage(msg, opt.fmt)}
+                                  title={`Download this response as ${opt.label}`}
+                                  className="px-1.5 py-0.5 rounded-md border border-slate-300/80 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-amber-400/20 hover:border-amber-400/60 text-[10px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-45 transition-colors"
+                                >
+                                  {busy ? '...' : opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => togglePinMessage(msg.id)}
+                          title={pinnedMsgIds.includes(msg.id) ? 'Unpin answer' : 'Pin / bookmark answer'}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer ${
+                            pinnedMsgIds.includes(msg.id)
+                              ? 'text-amber-500 bg-amber-500/15'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-amber-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <Bookmark className={`w-3 h-3 ${pinnedMsgIds.includes(msg.id) ? 'fill-current' : ''}`} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFeedback(msg.id, 'up')}
+                          title="Good answer"
+                          className={`p-1 rounded-md transition-colors cursor-pointer ${
+                            msgFeedback[msg.id] === 'up'
+                              ? 'text-emerald-500 bg-emerald-500/15'
+                              : 'text-slate-400 hover:text-emerald-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <ThumbsUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFeedback(msg.id, 'down')}
+                          title="Needs improvement"
+                          className={`p-1 rounded-md transition-colors cursor-pointer ${
+                            msgFeedback[msg.id] === 'down'
+                              ? 'text-rose-500 bg-rose-500/15'
+                              : 'text-slate-400 hover:text-rose-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <ThumbsDown className="w-3 h-3" />
+                        </button>
                       </>
                     )}
 
@@ -3888,22 +5248,36 @@ export default function AILab({
           })}
 
           {((isLoading && !streamingMsgId) || isGeneratingImage) && (
-            <div className="flex items-start gap-3 justify-start">
-              <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-cyan-500 flex items-center justify-center text-white shrink-0 shadow-md">
-                <Bot className="w-4 h-4" />
-              </div>
-              <div className="bg-white dark:bg-[#141d33] border border-slate-200 dark:border-slate-700/80 rounded-2xl px-4 py-3 text-xs sm:text-sm text-indigo-600 dark:text-indigo-400 flex items-center gap-2">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>
-                  {isGeneratingImage
-                    ? 'NeXuS Visual Engine is animating your artwork...'
-                    : webSearchEnabled
-                      ? 'NeXuS is searching live web & streaming...'
-                      : 'NeXuS is replying...'}
-                </span>
-              </div>
+            <NexusThinkingStatus mode={isGeneratingImage ? 'image' : activeThinkingMode} />
+          )}
+
+          {isLoading && Boolean(streamingMsgId) && !isGeneratingImage && (
+            <div className="pl-11 pt-0.5">
+              <NexusThinkingStatus compact mode={activeThinkingMode} />
             </div>
           )}
+
+          {/* Smart Contextual Follow-Up Chips under latest AI reply */}
+          {!isLoading && !isGeneratingImage && activeSession && activeSession.messages.length >= 2 && (() => {
+            const lastMsg = activeSession.messages[activeSession.messages.length - 1];
+            if (!lastMsg || lastMsg.role !== 'model') return null;
+            const prevUser = [...activeSession.messages].slice(0, -1).reverse().find(m => m.role === 'user');
+            const suggestions = buildFollowUpSuggestions(lastMsg.text, prevUser?.text || '');
+            return (
+              <div className="flex flex-wrap gap-1.5 pl-11 pt-1">
+                {suggestions.map(chip => (
+                  <button
+                    key={chip}
+                    type="button"
+                    onClick={() => void dispatchChatPrompt(chip)}
+                    className="px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900/85 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 border border-slate-200 dark:border-slate-700/80 hover:border-indigo-400 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
 
           <div ref={messagesEndRef} />
           </div>
@@ -3911,46 +5285,112 @@ export default function AILab({
           );
         })()}
 
-        {/* Image Studio Quick Bar (Free Create/Edit + Pro Nano Banana) */}
+        {/* Image Studio Quick Bar (Dual-Engine Prompt Forge + Quota Guard + Free/Cloudflare FLUX.1) */}
         {showNanoBanana && !isTimeLocked && (
-          <div className="px-4 py-2.5 bg-amber-50 dark:bg-[#0a1122] border-t border-amber-300 dark:border-indigo-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-bold">
-              <Wand2 className="w-4 h-4" />
-              <span>Image Create & Edit Mode</span>
-              <span className="text-[11px] font-normal text-slate-600 dark:text-slate-400 hidden sm:inline">
-                {attachments.some(a => a.mimeType.startsWith('image/'))
-                  ? `Editing attached image: ${attachments.find(a => a.mimeType.startsWith('image/'))?.name}`
-                  : 'Create animated artwork or attach an image to edit'}
-              </span>
+          <div className="px-4 py-2.5 bg-amber-50 dark:bg-[#0a1122] border-t border-amber-300 dark:border-indigo-500/30 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-bold">
+                <Wand2 className="w-4 h-4" />
+                <span>Image Create &amp; Edit Mode</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-900/10 dark:bg-slate-800 text-[10px] font-mono text-slate-700 dark:text-cyan-300">
+                  {dailyQuota.imagesUsed}/{dailyQuota.dailyImageSoftCap} today
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPromptForgeEnabled(p => !p)}
+                  title="Dual-Engine Prompt Forge rewrites short prompts into studio-grade FLUX.1 prompts"
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer transition-colors ${
+                    promptForgeEnabled
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-800 dark:text-amber-200'
+                      : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-500'
+                  }`}
+                >
+                  Prompt Forge: {promptForgeEnabled ? 'ON' : 'OFF'}
+                </button>
+                {cfImageStatus && (
+                  <span
+                    className={`px-2 py-0.5 rounded-lg border text-[10px] font-bold hidden sm:inline ${
+                      cfImageStatus.configured
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                        : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {cfImageStatus.configured ? 'Cloudflare Live' : 'Fallback Ready'}
+                  </span>
+                )}
+                <select
+                  value={nanoModel}
+                  onChange={e => setNanoModel(e.target.value as any)}
+                  className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-900 dark:text-slate-200"
+                >
+                  <option value="free-animator">NeXuS Animator ($0)</option>
+                  <option value="cloudflare-flux">Cloudflare Flux 1 Schnell (HD Free)</option>
+                  <option value="cloudflare-lightning">Cloudflare SDXL Lightning (Fast)</option>
+                  <option value="cloudflare-sdxl">Cloudflare SDXL Base (Photoreal)</option>
+                  <option value="gemini-3.1-flash-lite-image">NeXuS Image Fast</option>
+                  <option value="gemini-nano-banana-3">NeXuS Image 3 HD</option>
+                </select>
+                <select
+                  value={nanoAspectRatio}
+                  onChange={e => setNanoAspectRatio(e.target.value as any)}
+                  className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-900 dark:text-slate-200"
+                >
+                  <option value="1:1">1:1</option>
+                  <option value="16:9">16:9</option>
+                  <option value="9:16">9:16</option>
+                  <option value="4:3">4:3</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setShowNanoBanana(false)}
+                  className="p-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={nanoModel}
-                onChange={e => setNanoModel(e.target.value as any)}
-                className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-900 dark:text-slate-200"
-              >
-                <option value="free-animator">Free AI Animator ($0)</option>
-                <option value="gemini-3.1-flash-lite-image">Pro Nano Banana Fast</option>
-                <option value="gemini-nano-banana-3">Pro Nano Banana 3 HD</option>
-              </select>
-              <select
-                value={nanoAspectRatio}
-                onChange={e => setNanoAspectRatio(e.target.value as any)}
-                className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-900 dark:text-slate-200"
-              >
-                <option value="1:1">1:1</option>
-                <option value="16:9">16:9</option>
-                <option value="9:16">9:16</option>
-                <option value="4:3">4:3</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => setShowNanoBanana(false)}
-                className="p-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+
+            {/* Live Dual-Engine Prompt Forge Preview */}
+            {promptForgeEnabled && inputMessage.trim().length > 0 && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-900/90 border border-amber-400/35 text-[11px] text-slate-700 dark:text-slate-200">
+                <span className="font-bold text-amber-700 dark:text-amber-300 mr-1.5">
+                  Forged FLUX Prompt:
+                </span>
+                <span className="font-mono text-[10px] leading-relaxed">
+                  {forgeStudioImagePrompt(inputMessage)}
+                </span>
+              </div>
+            )}
+
+            {/* Free-Tier Quota Guard Fallback Card */}
+            {quotaFallbackPrompt && (
+              <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-400/40 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-rose-700 dark:text-rose-200 font-semibold">
+                  Daily free image soft cap ({dailyQuota.dailyImageSoftCap}) reached. Copy your enhanced prompt below or switch to NeXuS Animator ($0):
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(quotaFallbackPrompt);
+                      setQuotaFallbackPrompt(null);
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-rose-600 text-white font-bold cursor-pointer"
+                  >
+                    Copy Prompt
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuotaFallbackPrompt(null)}
+                    className="px-2 py-1 rounded-md bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -4093,6 +5533,31 @@ export default function AILab({
                 </div>
               )}
 
+              {/* Transient Smart Slash Commands Hint Bar (only visible while typing '/') */}
+              {inputMessage.startsWith('/') && !showNanoBanana && (
+                <div className="mb-1.5 flex flex-wrap gap-1.5 px-1">
+                  {SLASH_COMMANDS.filter(s =>
+                    s.cmd.startsWith(inputMessage.split(/\s+/)[0].toLowerCase())
+                  ).map(s => (
+                    <button
+                      key={s.cmd}
+                      type="button"
+                      onClick={() => setInputMessage(`${s.cmd} `)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900/90 dark:bg-slate-800 border border-cyan-500/40 text-[11px] text-white flex items-center gap-1.5 cursor-pointer hover:bg-indigo-600 transition-colors"
+                    >
+                      <span className="font-mono font-bold text-cyan-300">{s.cmd}</span>
+                      <span className="text-slate-300 hidden sm:inline">{s.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {cardNotice && (
+                <div className="mb-1.5 text-center text-[11px] font-bold text-emerald-500">
+                  {cardNotice}
+                </div>
+              )}
+
               {/* Unified Creator Input Pill */}
               <form
                 onSubmit={showNanoBanana ? handleGenerateNanoBanana : handleSendMessage}
@@ -4172,124 +5637,57 @@ export default function AILab({
                     </div>
                   </div>
                 ) : (
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full">
-                    {/* Tool Buttons Row (compact row below input on phones, inline left on tablet/desktop) */}
-                    <div className="order-2 sm:order-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        disabled={isLoading || isGeneratingImage || attachments.length >= 3}
-                        title="Attach file or image (max 3)"
-                        aria-label="Attach file"
-                        className="min-h-[38px] sm:min-h-0 px-2.5 sm:p-2.5 rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 disabled:opacity-40 shrink-0 cursor-pointer transition-colors flex items-center gap-1.5 text-xs font-semibold"
-                      >
-                        <Paperclip className="w-4 h-4" />
-                        <span className="sm:hidden">Attach</span>
-                      </button>
+                  <div className="flex items-center gap-1.5 flex-1 min-w-0 w-full">
+                    <input
+                      ref={inputElRef}
+                      type="text"
+                      value={inputMessage}
+                      onChange={e => setInputMessage(e.target.value)}
+                      placeholder={
+                        showNanoBanana
+                          ? attachments.some(a => a.mimeType.startsWith('image/'))
+                            ? 'Describe edits for your image...'
+                            : 'Describe the image to create...'
+                          : !isOnline
+                            ? 'Offline — save note locally...'
+                            : 'Message NeXuS... (tap ⋮ at top for tools)'
+                      }
+                      className="flex-1 bg-transparent px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none min-w-0"
+                      disabled={isLoading || isGeneratingImage || isTranscribing}
+                    />
 
-                      <button
-                        type="button"
-                        onClick={() => setShowNanoBanana(prev => !prev)}
-                        disabled={isLoading || isGeneratingImage}
-                        title="Generate or edit images directly in chat"
-                        aria-label="Image create or edit mode"
-                        className={`min-h-[38px] sm:min-h-0 px-2.5 py-2.5 rounded-xl border transition-all shrink-0 cursor-pointer disabled:opacity-40 flex items-center gap-1.5 text-xs font-semibold ${
-                          showNanoBanana
-                            ? 'bg-amber-500 text-slate-950 border-amber-400'
-                            : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-amber-600 dark:text-amber-300'
-                        }`}
-                      >
-                        <ImagePlus className="w-4 h-4" />
-                        <span>Image</span>
-                      </button>
+                    <button
+                      type="button"
+                      onClick={toggleMicRecording}
+                      disabled={isLoading || isGeneratingImage || isTranscribing}
+                      title="Record voice note"
+                      aria-label="Voice microphone input"
+                      className="min-w-[44px] min-h-[44px] rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-cyan-500/15 border border-slate-200 dark:border-slate-700 text-cyan-700 dark:text-cyan-300 transition-colors flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 active:scale-95"
+                    >
+                      {isTranscribing ? (
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                      ) : (
+                        <Mic className="w-5 h-5" />
+                      )}
+                    </button>
 
-                      <button
-                        type="button"
-                        onClick={() => setShowStickerTray(prev => !prev)}
-                        title="Emojis & Instant Prompt Stickers"
-                        aria-label="Emojis and quick stickers"
-                        className={`min-h-[38px] sm:min-h-0 px-2.5 sm:p-2.5 rounded-xl border transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-semibold ${
-                          showStickerTray
-                            ? 'bg-indigo-600 text-white border-indigo-500'
-                            : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-indigo-600 dark:text-cyan-300'
-                        }`}
-                      >
-                        <Smile className="w-4 h-4" />
-                        <span className="sm:hidden">Emoji</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCustomizeInitialTab('rules');
-                          setShowCustomizeModal(true);
-                        }}
-                        title="Customize NeXuS rules, 12 Suggested bubbles & 40 filters"
-                        aria-label="Customize NeXuS"
-                        className={`min-h-[38px] sm:min-h-0 px-2.5 sm:p-2.5 rounded-xl border transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-semibold ${
-                          customRules.some(r => r.active) || selectedBubbleFrameId !== 'none' || selectedFilterId !== 'none'
-                            ? 'bg-gradient-to-tr from-indigo-600 to-purple-600 text-white border-indigo-500'
-                            : 'bg-white/80 dark:bg-slate-800/80 hover:bg-white dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-purple-600 dark:text-purple-300'
-                        }`}
-                      >
-                        <SlidersHorizontal className="w-4 h-4" />
-                        <span className="sm:hidden">Style</span>
-                      </button>
-                    </div>
-
-                    {/* Full-Width Input + Big Thumb-Friendly Mic & Send Buttons */}
-                    <div className="order-1 sm:order-2 flex items-center gap-1.5 flex-1 min-w-0">
-                      <input
-                        ref={inputElRef}
-                        type="text"
-                        value={inputMessage}
-                        onChange={e => setInputMessage(e.target.value)}
-                        placeholder={
-                          showNanoBanana
-                            ? attachments.some(a => a.mimeType.startsWith('image/'))
-                              ? 'Describe edits for your image...'
-                              : 'Describe the image to create...'
-                            : !isOnline
-                              ? 'Offline — save note locally...'
-                              : 'Ask anything or generate an image...'
-                        }
-                        className="flex-1 bg-transparent px-2.5 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none min-w-0"
-                        disabled={isLoading || isGeneratingImage || isTranscribing}
-                      />
-
-                      <button
-                        type="button"
-                        onClick={toggleMicRecording}
-                        disabled={isLoading || isGeneratingImage || isTranscribing}
-                        title="Record voice note with live inline controls"
-                        aria-label="Voice microphone input"
-                        className="min-w-[44px] min-h-[44px] rounded-xl bg-white/80 dark:bg-slate-800/80 hover:bg-cyan-500/15 border border-slate-200 dark:border-slate-700 text-cyan-700 dark:text-cyan-300 transition-colors flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 active:scale-95"
-                      >
-                        {isTranscribing ? (
-                          <Loader2 className="w-5 h-5 animate-spin" />
-                        ) : (
-                          <Mic className="w-5 h-5" />
-                        )}
-                      </button>
-
-                      <button
-                        type="submit"
-                        disabled={
-                          isLoading ||
-                          isGeneratingImage ||
-                          isTranscribing ||
-                          (!inputMessage.trim() && attachments.length === 0)
-                        }
-                        className={`min-w-[46px] min-h-[44px] px-3.5 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all shadow-sm disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 shrink-0 cursor-pointer active:scale-95 ${
-                          showNanoBanana
-                            ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                            : 'bg-indigo-600 hover:bg-indigo-500 text-white'
-                        }`}
-                      >
-                        {showNanoBanana ? <Wand2 className="w-4 h-4" /> : <ArrowUp className="w-5 h-5 sm:w-4 sm:h-4" />}
-                        <span className="hidden sm:inline">{showNanoBanana ? 'Create' : 'Send'}</span>
-                      </button>
-                    </div>
+                    <button
+                      type="submit"
+                      disabled={
+                        isLoading ||
+                        isGeneratingImage ||
+                        isTranscribing ||
+                        (!inputMessage.trim() && attachments.length === 0)
+                      }
+                      className={`min-w-[46px] min-h-[44px] px-3.5 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all shadow-sm disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 shrink-0 cursor-pointer active:scale-95 ${
+                        showNanoBanana
+                          ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                          : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                      }`}
+                    >
+                      {showNanoBanana ? <Wand2 className="w-4 h-4" /> : <ArrowUp className="w-5 h-5 sm:w-4 sm:h-4" />}
+                      <span className="hidden sm:inline">{showNanoBanana ? 'Create' : 'Send'}</span>
+                    </button>
                   </div>
                 )}
               </form>
@@ -4297,6 +5695,243 @@ export default function AILab({
           )}
         </div>
       </section>
+
+      {/* Side-by-Side Canvas Draft Editor */}
+      {canvasOpen && (
+        <CanvasDraftPanel
+          title={canvasTitle}
+          content={canvasContent}
+          onChangeTitle={setCanvasTitle}
+          onChangeContent={setCanvasContent}
+          onClose={() => setCanvasOpen(false)}
+          onSendBackToChat={draft => {
+            setCanvasOpen(false);
+            void dispatchChatPrompt(`Please review, polish, and improve this draft:\n\n${draft}`);
+          }}
+        />
+      )}
+
+      {/* Custom Personas Modal */}
+      {showPersonasModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg max-h-[85vh] overflow-y-auto bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-700 rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white text-sm">
+                <Sparkles className="w-4 h-4 text-indigo-500" />
+                <span>Custom Personas &amp; Saved Prompts</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPersonasModal(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {[...BUILTIN_PERSONAS, ...customPersonas].map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setActivePersonaId(p.id);
+                    setShowPersonasModal(false);
+                  }}
+                  className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                    activePersonaId === p.id
+                      ? 'bg-indigo-500/15 border-indigo-500 text-indigo-900 dark:text-white'
+                      : 'bg-slate-50 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 hover:border-indigo-400'
+                  }`}
+                >
+                  <div className="text-xs font-bold flex items-center justify-between gap-2">
+                    <span className="truncate">{p.name}</span>
+                    {!p.builtIn && (
+                      <span
+                        onClick={e => {
+                          e.stopPropagation();
+                          setCustomPersonas(prev => prev.filter(x => x.id !== p.id));
+                          if (activePersonaId === p.id) setActivePersonaId('default');
+                        }}
+                        className="text-rose-400 hover:text-rose-500 text-[10px]"
+                      >
+                        Delete
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
+                    {p.shortDesc}
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">Create New Persona</div>
+              <input
+                type="text"
+                value={newPersonaName}
+                onChange={e => setNewPersonaName(e.target.value)}
+                placeholder="Persona name (e.g. Startup Coach)"
+                className="w-full rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+              />
+              <textarea
+                value={newPersonaInstruction}
+                onChange={e => setNewPersonaInstruction(e.target.value)}
+                rows={3}
+                placeholder="How should NeXuS reply in this persona?"
+                className="w-full rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
+              />
+              <button
+                type="button"
+                onClick={handleSaveCustomPersona}
+                disabled={!newPersonaName.trim() || !newPersonaInstruction.trim()}
+                className="w-full py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer disabled:opacity-40"
+              >
+                Save &amp; Activate Persona
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pinned Answers Drawer Modal */}
+      {showPinnedModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg max-h-[82vh] overflow-y-auto bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-700 rounded-2xl p-5 space-y-3 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white text-sm">
+                <Bookmark className="w-4 h-4 text-amber-500" />
+                <span>Pinned Answers ({pinnedMsgIds.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPinnedModal(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {(() => {
+              const allMsgs = sessions.flatMap(s =>
+                s.messages
+                  .filter(m => pinnedMsgIds.includes(m.id))
+                  .map(m => ({ ...m, sessionId: s.id, sessionTitle: s.title }))
+              );
+              if (allMsgs.length === 0) {
+                return (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
+                    Tap the bookmark icon on any NeXuS answer to pin it here for quick access.
+                  </p>
+                );
+              }
+              return (
+                <div className="space-y-2.5">
+                  {allMsgs.map(pm => (
+                    <div
+                      key={pm.id}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                        <span className="truncate">{pm.sessionTitle}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSessionId(pm.sessionId);
+                              setShowPinnedModal(false);
+                              handleOpenInCanvas(pm.text, pm.sessionTitle);
+                            }}
+                            className="text-cyan-500 hover:underline cursor-pointer"
+                          >
+                            Canvas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => togglePinMessage(pm.id)}
+                            className="text-rose-400 hover:underline cursor-pointer"
+                          >
+                            Unpin
+                          </button>
+                        </div>
+                      </div>
+                      <p className="nexus-answer-font text-xs text-slate-800 dark:text-slate-200 line-clamp-4">
+                        {pm.text}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Response Compare Modal (Fast 1.0 vs Enhanced 4.5) */}
+      {compareState.open && (
+        <div
+          className="fixed inset-0 z-[72] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setCompareState(prev => ({ ...prev, open: false }))}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Side-by-Side Response Compare"
+            onClick={e => e.stopPropagation()}
+            className="w-full max-w-4xl max-h-[85dvh] rounded-2xl bg-white dark:bg-[#0b1121] border border-cyan-500/35 shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50 dark:bg-[#0e162b]">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Columns2 className="w-4 h-4 text-cyan-500 shrink-0" />
+                  <span>Side-by-Side Response Compare</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {compareState.prompt}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompareState(prev => ({ ...prev, open: false }))}
+                aria-label="Close Compare Modal"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-300">
+                  Fast Direct (Level 1.0)
+                </div>
+                {compareState.loading ? (
+                  <div className="py-5">
+                    <NexusThinkingStatus compact mode={detectThinkingMode(compareState.prompt, false)} />
+                  </div>
+                ) : compareState.fastError ? (
+                  <p className="text-xs text-rose-500">{compareState.fastError}</p>
+                ) : (
+                  <MarkdownMessage text={compareState.fastText} isUser={false} surfaceTone="auto" />
+                )}
+              </div>
+              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3.5 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-300">
+                  Deep Enhanced (Level 4.5)
+                </div>
+                {compareState.loading ? (
+                  <div className="py-5">
+                    <NexusThinkingStatus compact mode={detectThinkingMode(compareState.prompt, false)} />
+                  </div>
+                ) : compareState.deepError ? (
+                  <p className="text-xs text-rose-500">{compareState.deepError}</p>
+                ) : (
+                  <MarkdownMessage text={compareState.deepText} isUser={false} surfaceTone="auto" />
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

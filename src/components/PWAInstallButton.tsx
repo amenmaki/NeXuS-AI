@@ -43,9 +43,7 @@ export const PWAInstallButton: React.FC = () => {
   };
 
   const handleOpenInAppClick = () => {
-    const deepLink = isAndroid
-      ? 'intent://open#Intent;scheme=nexus;package=com.example;end'
-      : 'web+nexus://open';
+    const deepLink = isAndroid ? window.location.origin : 'web+nexus://open';
     triggerProtocolAnchor(deepLink);
 
     // If the browser tab remains focused/visible (OS didn't switch into app directly),
@@ -116,16 +114,7 @@ export const PWAInstallButton: React.FC = () => {
                   className="w-full min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <ExternalLink className="w-4 h-4" />
-                  <span>Open Installed Web App</span>
-                </a>
-
-                <a
-                  href="intent://open#Intent;scheme=nexus;package=com.example;end"
-                  onClick={() => setShowOpenAppModal(false)}
-                  className="w-full min-h-[42px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Smartphone className="w-4 h-4" />
-                  <span>Open Android NeXuS App</span>
+                  <span>Open Installed NeXuS App</span>
                 </a>
               </div>
 
@@ -171,7 +160,7 @@ export const PWAInstallButton: React.FC = () => {
         }
       >
         <Download className="w-3.5 h-3.5 shrink-0" />
-        <span>{wasAppDeleted ? 'Reinstall App' : 'Install App'}</span>
+        <span>{wasAppDeleted ? 'Reinstall' : 'Install'}</span>
       </button>
 
       {showInstallGuideModal && (
@@ -241,7 +230,7 @@ export const PWAInstallButton: React.FC = () => {
                     2
                   </span>
                   <span>
-                    On phones/tablets, you can also open the Chrome menu (<strong>&#8942;</strong>) and tap <strong>Install app</strong> / <strong>Add to Home screen</strong> to install NeXuS like a native app.
+                    Supported on <strong>Android 8.1+</strong> (Chrome &amp; APK), iOS Safari, and desktop browsers. On phones/tablets, open the Chrome menu (<strong>&#8942;</strong>) and tap <strong>Install app</strong> / <strong>Add to Home screen</strong>.
                   </span>
                 </li>
               </ol>

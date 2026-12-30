@@ -36,7 +36,7 @@ import {
   SYSTEM_CONNECTORS_UPDATED_EVENT,
 } from '../data/nexusCustomization';
 
-export type WorkspaceTabId = 'ailab' | 'live' | 'studio' | 'explore' | 'asi' | 'games' | 'dev' | 'security';
+export type WorkspaceTabId = 'ailab' | 'live' | 'studio' | 'music' | 'bots' | 'build' | 'explore' | 'asi' | 'games' | 'dev' | 'security';
 export type StudioSubTabId = 'story' | 'video' | 'image' | 'voice' | 'music' | 'transcribe' | 'editor' | 'saved';
 
 interface HelperCommandLog {
@@ -294,6 +294,9 @@ export const NexusHelperOverlay: React.FC<NexusHelperOverlayProps> = ({
           const validTab: WorkspaceTabId =
             target === 'live' ||
             target === 'studio' ||
+            target === 'music' ||
+            target === 'bots' ||
+            target === 'build' ||
             target === 'explore' ||
             target === 'asi' ||
             target === 'games' ||

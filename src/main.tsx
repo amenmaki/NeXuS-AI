@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
+import { initNexusAutoUpdate } from './utils/autoUpdate';
 
 if (typeof window !== 'undefined') {
   (window as any).gm_authFailure = () => {
@@ -17,15 +18,7 @@ if (typeof window !== 'undefined') {
   };
 }
 
-if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker
-      .register('/sw.js', { scope: '/' })
-      .catch(() => {
-        // Ignore SW errors in restricted preview iframes
-      });
-  });
-}
+initNexusAutoUpdate();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

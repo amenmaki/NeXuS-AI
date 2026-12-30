@@ -32,7 +32,8 @@ import {
   Target,
   SlidersHorizontal,
   Gamepad2,
-  Monitor
+  Monitor,
+  Hammer
 } from 'lucide-react';
 import type { StudioSubTabId, WorkspaceTabId } from './NexusHelperOverlay';
 
@@ -96,7 +97,276 @@ const HAND_CONNECTIONS: Array<[number, number]> = [
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const DWELL_CLICK_MS = 700;
+const DEFAULT_DWELL_CLICK_MS = 700;
+const MOTION_SETTINGS_KEY = 'nexus_hand_motion_settings_v1';
+
+interface HandMotionSettings {
+  sensitivity: number;
+  smoothing: number;
+  reachMargin: number;
+  pinchThreshold: number;
+  dwellMs: number;
+  movieVfxEnabled: boolean;
+  idleVfxSec: number;
+}
+
+const DEFAULT_MOTION_SETTINGS: HandMotionSettings = {
+  sensitivity: 1.0,
+  smoothing: 0.40,
+  reachMargin: 0.13,
+  pinchThreshold: 0.44,
+  dwellMs: DEFAULT_DWELL_CLICK_MS,
+  movieVfxEnabled: true,
+  idleVfxSec: 2.2,
+};
+
+function loadMotionSettings(): HandMotionSettings {
+  try {
+    const raw = localStorage.getItem(MOTION_SETTINGS_KEY);
+    if (!raw) return DEFAULT_MOTION_SETTINGS;
+    const p = JSON.parse(raw);
+    return {
+      sensitivity: Math.max(0.5, Math.min(2.0, Number(p.sensitivity ?? 1.0))),
+      smoothing: Math.max(0.15, Math.min(0.85, Number(p.smoothing ?? 0.40))),
+      reachMargin: Math.max(0.05, Math.min(0.28, Number(p.reachMargin ?? 0.13))),
+      pinchThreshold: Math.max(0.25, Math.min(0.65, Number(p.pinchThreshold ?? 0.44))),
+      dwellMs: Math.max(350, Math.min(1500, Number(p.dwellMs ?? DEFAULT_DWELL_CLICK_MS))),
+      movieVfxEnabled: p.movieVfxEnabled !== false,
+      idleVfxSec: Math.max(1.2, Math.min(5.0, Number(p.idleVfxSec ?? 2.2))),
+    };
+  } catch {
+    return DEFAULT_MOTION_SETTINGS;
+  }
+}
+
+type MovieActionKind =
+  | 'REPULSOR BLAST'
+  | 'SLING PORTAL'
+  | 'STORM LIGHTNING'
+  | 'FORCE WAVE'
+  | 'ENERGY SHIELD'
+  | 'COSMIC VORTEX'
+  | 'PLASMA CHARGE'
+  | 'CYBER CASCADE';
+
+const MOVIE_ACTIONS: MovieActionKind[] = [
+  'REPULSOR BLAST',
+  'SLING PORTAL',
+  'STORM LIGHTNING',
+  'FORCE WAVE',
+  'ENERGY SHIELD',
+  'COSMIC VORTEX',
+  'PLASMA CHARGE',
+  'CYBER CASCADE',
+];
+
+function drawMovieActionVfx(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  kind: MovieActionKind,
+  progress: number,
+  nowMs: number
+) {
+  const easeOut = 1 - Math.pow(1 - progress, 3);
+  const fade = progress < 0.78 ? 1 : Math.max(0, 1 - (progress - 0.78) / 0.22);
+  ctx.save();
+  ctx.globalAlpha = fade;
+
+  if (kind === 'REPULSOR BLAST') {
+    const coreR = 22 + Math.sin(nowMs * 0.03) * 5;
+    const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, coreR * 3.4);
+    grad.addColorStop(0, 'rgba(255,255,255,0.98)');
+    grad.addColorStop(0.28, 'rgba(56,189,248,0.85)');
+    grad.addColorStop(0.6, 'rgba(245,158,11,0.45)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, coreR * 3.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 3; i++) {
+      const r = 34 + easeOut * (120 + i * 55);
+      ctx.strokeStyle = i % 2 === 0 ? '#22d3ee' : '#fbbf24';
+      ctx.lineWidth = 4 - i;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  } else if (kind === 'SLING PORTAL') {
+    const outerR = 45 + easeOut * 88;
+    const rot = nowMs * 0.008;
+    ctx.translate(cx, cy);
+    ctx.rotate(rot);
+    ctx.strokeStyle = '#f97316';
+    ctx.shadowColor = '#fb923c';
+    ctx.shadowBlur = 18;
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(0, 0, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([12, 8]);
+    ctx.beginPath();
+    ctx.arc(0, 0, outerR - 12, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Orbiting fiery sparks
+    for (let i = 0; i < 18; i++) {
+      const a = (i / 18) * Math.PI * 2 + rot * 1.6;
+      const dist = outerR + Math.sin(i * 3 + nowMs * 0.02) * 14;
+      ctx.fillStyle = i % 2 === 0 ? '#fef08a' : '#fb923c';
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * dist, Math.sin(a) * dist, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  } else if (kind === 'STORM LIGHTNING') {
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.shadowColor = '#38bdf8';
+    ctx.shadowBlur = 18;
+    for (let b = 0; b < 7; b++) {
+      let px = cx;
+      let py = cy;
+      let angle = (b / 7) * Math.PI * 2 + Math.sin(nowMs * 0.05 + b) * 0.5;
+      ctx.lineWidth = b % 2 === 0 ? 3.5 : 2;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      for (let s = 0; s < 5; s++) {
+        angle += (Math.random() - 0.5) * 1.05;
+        px += Math.cos(angle) * (24 + easeOut * 18);
+        py += Math.sin(angle) * (24 + easeOut * 18);
+        ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 18 + Math.random() * 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  } else if (kind === 'FORCE WAVE') {
+    for (let i = 0; i < 4; i++) {
+      const p = (progress * 1.4 - i * 0.16);
+      if (p <= 0 || p > 1.1) continue;
+      ctx.strokeStyle = `rgba(165,243,252,${Math.max(0, 1 - p)})`;
+      ctx.lineWidth = 6 * (1 - Math.min(0.8, p));
+      ctx.beginPath();
+      ctx.arc(cx, cy, 24 + p * 185, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * Math.PI * 2 + progress * 2.2;
+      const d = 30 + easeOut * 165;
+      ctx.fillStyle = '#67e8f9';
+      ctx.fillRect(cx + Math.cos(a) * d - 4, cy + Math.sin(a) * d - 4, 8, 8);
+    }
+  } else if (kind === 'ENERGY SHIELD') {
+    const r = 52 + easeOut * 66;
+    ctx.translate(cx, cy);
+    ctx.rotate(nowMs * 0.0025);
+    const drawHex = (rad: number, color: string, lw: number) => {
+      ctx.beginPath();
+      for (let i = 0; i < 6; i++) {
+        const a = (i * Math.PI) / 3;
+        if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+        else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.stroke();
+    };
+    ctx.shadowColor = '#22d3ee';
+    ctx.shadowBlur = 16;
+    drawHex(r, '#22d3ee', 5);
+    drawHex(r * 0.72, '#a78bfa', 3);
+    drawHex(r * 0.44, '#38bdf8', 2);
+    ctx.fillStyle = 'rgba(34,211,238,0.16)';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  } else if (kind === 'COSMIC VORTEX') {
+    ctx.translate(cx, cy);
+    for (let arm = 0; arm < 4; arm++) {
+      ctx.beginPath();
+      for (let t = 0; t < 24; t++) {
+        const rad = 10 + t * (4 + easeOut * 2);
+        const a = arm * (Math.PI / 2) + t * 0.28 - nowMs * 0.007;
+        const x = Math.cos(a) * rad;
+        const y = Math.sin(a) * rad;
+        if (t === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = arm % 2 === 0 ? '#a855f7' : '#22d3ee';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#020617';
+    ctx.beginPath();
+    ctx.arc(0, 0, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  } else if (kind === 'PLASMA CHARGE') {
+    const r = 30 + easeOut * 48 + Math.sin(nowMs * 0.04) * 8;
+    const g = ctx.createRadialGradient(cx, cy, 4, cx, cy, r * 1.9);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.35, '#38bdf8');
+    g.addColorStop(0.7, '#6366f1');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 1.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 + nowMs * 0.005;
+      const inR = r * 1.1;
+      const outR = r * 2.3 + Math.random() * 20;
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * inR, cy + Math.sin(a) * inR);
+      ctx.lineTo(cx + Math.cos(a) * outR, cy + Math.sin(a) * outR);
+      ctx.stroke();
+    }
+  } else {
+    // CYBER CASCADE
+    const chars = '01NEXUS$#%@*';
+    ctx.font = 'bold 16px monospace';
+    for (let c = -4; c <= 4; c++) {
+      const x = cx + c * 22;
+      for (let r = 0; r < 6; r++) {
+        const y = cy - 40 + ((nowMs * 0.25 + r * 28 + Math.abs(c) * 19) % 180);
+        const ch = chars[(r + Math.abs(c) + Math.floor(nowMs / 100)) % chars.length];
+        ctx.fillStyle = r === 5 ? '#bbf7d0' : '#22c55e';
+        ctx.fillText(ch, x, y);
+      }
+    }
+  }
+
+  // Cinematic action title pill above hand
+  const labelY = Math.max(46, cy - 110);
+  ctx.font = '800 13px system-ui, sans-serif';
+  const textW = ctx.measureText(kind).width + 24;
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(cx - textW / 2, labelY - 14, textW, 28, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#e0f2fe';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(kind, cx, labelY);
+  ctx.restore();
+}
+
 const INTERACTIVE_SELECTOR =
   'button:not(:disabled), a[href], [role="button"], [role="tab"], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, label[for], [data-jarvis-clickable]';
 
@@ -298,6 +568,20 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
   const [selectedCameraId, setSelectedCameraId] = useState<string>('auto');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [mirrorFeed, setMirrorFeed] = useState<boolean>(true);
+  const [motionSettings, setMotionSettings] = useState<HandMotionSettings>(() => loadMotionSettings());
+  const [activeMovieAction, setActiveMovieAction] = useState<MovieActionKind | null>(null);
+
+  const updateMotionSetting = useCallback(<K extends keyof HandMotionSettings>(key: K, val: HandMotionSettings[K]) => {
+    setMotionSettings(prev => {
+      const next = { ...prev, [key]: val };
+      try {
+        localStorage.setItem(MOTION_SETTINGS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -313,6 +597,28 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
   actionModeRef.current = actionMode;
   const dwellEnabledRef = useRef<boolean>(dwellEnabled);
   dwellEnabledRef.current = dwellEnabled;
+  const motionRef = useRef<HandMotionSettings>(motionSettings);
+  motionRef.current = motionSettings;
+  const gestureRef = useRef<JarvisGestureState>(gesture);
+  gestureRef.current = gesture;
+
+  // Idle hand -> random movie-action VFX state
+  const lastHandAnchorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const handStillSinceRef = useRef<number>(0);
+  const activeVfxRef = useRef<{ kind: MovieActionKind; startedAt: number; durationMs: number; anchorX: number; anchorY: number } | null>(null);
+
+  const triggerRandomMovieAction = useCallback((anchorX?: number, anchorY?: number) => {
+    const pick = MOVIE_ACTIONS[Math.floor(Math.random() * MOVIE_ACTIONS.length)];
+    activeVfxRef.current = {
+      kind: pick,
+      startedAt: performance.now(),
+      durationMs: 2400,
+      anchorX: anchorX ?? lastHandAnchorRef.current.x,
+      anchorY: anchorY ?? lastHandAnchorRef.current.y,
+    };
+    setActiveMovieAction(pick);
+    handStillSinceRef.current = performance.now();
+  }, []);
 
   const smoothPosRef = useRef({ x: 0.5, y: 0.5 });
   const grabbedIdRef = useRef<string | null>(null);
@@ -546,10 +852,38 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       if (!ctx) return;
       ctx.clearRect(0, 0, targetW, targetH);
 
-      if (!landmarks || landmarks.length < 21) return;
+      if (!landmarks || landmarks.length < 21) {
+        // If user manually triggered a movie action without hand, still show it at center
+        const vfx = activeVfxRef.current;
+        if (vfx) {
+          const elapsed = performance.now() - vfx.startedAt;
+          if (elapsed < vfx.durationMs) {
+            drawMovieActionVfx(ctx, vfx.anchorX * targetW, vfx.anchorY * targetH, vfx.kind, elapsed / vfx.durationMs, performance.now());
+          } else {
+            activeVfxRef.current = null;
+            setActiveMovieAction(null);
+          }
+        }
+        return;
+      }
 
       const mapX = (nx: number) => (mirroredCoords ? (1 - nx) * targetW : nx * targetW);
       const mapY = (ny: number) => ny * targetH;
+
+      // Render active cinematic movie-action VFX right from the user's palm!
+      const vfx = activeVfxRef.current;
+      if (vfx) {
+        const nowMs = performance.now();
+        const elapsed = nowMs - vfx.startedAt;
+        if (elapsed < vfx.durationMs) {
+          const px = mapX(landmarks[9].x);
+          const py = mapY(landmarks[9].y);
+          drawMovieActionVfx(ctx, px, py, vfx.kind, elapsed / vfx.durationMs, nowMs);
+        } else {
+          activeVfxRef.current = null;
+          setActiveMovieAction(null);
+        }
+      }
 
       const isAction =
         activeGesture === 'PINCH_GRAB' ||
@@ -620,6 +954,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         wasPinchingRef.current = false;
         dwellTargetRef.current = null;
         dwellFiredForRef.current = null;
+        handStillSinceRef.current = 0;
         clearGrabState();
         return;
       }
@@ -646,16 +981,33 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         const mid = landmarks[12];
 
         // Normalize pinch distance by hand palm size so easy pinch works near OR far!
+        const ms = motionRef.current;
         const palmSize = Math.max(0.06, Math.hypot(wrist.x - midMcp.x, wrist.y - midMcp.y));
         const rawDist = Math.hypot(idx.x - thm.x, idx.y - thm.y);
         ratio = rawDist / palmSize;
-        isPinching = ratio < 0.44;
+        isPinching = ratio < ms.pinchThreshold;
 
-        // Remap central 74% of camera frame to full screen so one hand easily reaches every edge
+        // Detect when user's hand stops moving -> launch random cinematic movie-action VFX!
+        const handMove = Math.hypot(midMcp.x - lastHandAnchorRef.current.x, midMcp.y - lastHandAnchorRef.current.y);
+        if (handMove > 0.018) {
+          lastHandAnchorRef.current = { x: midMcp.x, y: midMcp.y };
+          handStillSinceRef.current = now;
+        } else if (ms.movieVfxEnabled) {
+          if (handStillSinceRef.current === 0) {
+            handStillSinceRef.current = now;
+          } else if (
+            now - handStillSinceRef.current >= ms.idleVfxSec * 1000 &&
+            (!activeVfxRef.current || now - activeVfxRef.current.startedAt > activeVfxRef.current.durationMs + 300)
+          ) {
+            triggerRandomMovieAction(mirroredCoords ? 1 - midMcp.x : midMcp.x, midMcp.y);
+          }
+        }
+
+        // Remap active center box to full screen so one hand easily reaches every edge
         const aimX = isPinching ? (idx.x + thm.x) * 0.5 : idx.x;
         const aimY = isPinching ? (idx.y + thm.y) * 0.5 : idx.y;
-        normX = remapCenterRange(mirroredCoords ? 1 - aimX : aimX, 0.13);
-        normY = remapCenterRange(aimY, 0.13);
+        normX = remapCenterRange(mirroredCoords ? 1 - aimX : aimX, ms.reachMargin);
+        normY = remapCenterRange(aimY, ms.reachMargin);
 
         const extended = countExtendedFingers(landmarks);
 
@@ -699,11 +1051,13 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
         }
       }
 
-      // Adaptive smoothing: steady when aiming precisely, ultra-snappy on quick sweeps
+      // Adaptive smoothing driven by live Hand Motion Settings
+      const msLive = motionRef.current;
       const targetX = Math.max(0, Math.min(1, normX));
       const targetY = Math.max(0, Math.min(1, normY));
       const moveDelta = Math.hypot(targetX - smoothPosRef.current.x, targetY - smoothPosRef.current.y);
-      const alpha = moveDelta > 0.08 ? 0.62 : 0.36;
+      const baseAlpha = moveDelta > 0.08 ? Math.min(0.92, msLive.smoothing + 0.24) : msLive.smoothing;
+      const alpha = Math.max(0.12, Math.min(0.95, baseAlpha * msLive.sensitivity));
       smoothPosRef.current.x += alpha * (targetX - smoothPosRef.current.x);
       smoothPosRef.current.y += alpha * (targetY - smoothPosRef.current.y);
 
@@ -764,7 +1118,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
           dwellFiredForRef.current = null;
           setDwellProgress(0);
         } else if (dwellFiredForRef.current !== hoveredTarget.element) {
-          const pct = Math.min(1, (now - dwellStartRef.current) / DWELL_CLICK_MS);
+          const pct = Math.min(1, (now - dwellStartRef.current) / motionRef.current.dwellMs);
           setDwellProgress(pct);
           if (pct >= 1) {
             dwellFiredForRef.current = hoveredTarget.element;
@@ -836,9 +1190,10 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       }
 
       wasPinchingRef.current = isPinching;
+      gestureRef.current = nextGesture;
       setGesture(nextGesture);
     },
-    [clearGrabState, emitGrabChange, emitMoveChat, onResetChats, performElementClick, resolveTargetAt]
+    [clearGrabState, emitGrabChange, emitMoveChat, onResetChats, performElementClick, resolveTargetAt, triggerRandomMovieAction]
   );
 
   const startBrowserCamera = useCallback(
@@ -919,13 +1274,7 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
               setFps(Math.round(1000 / dt));
             }
 
-            const drawState: JarvisGestureState = grabbedIdRef.current
-              ? 'PINCH_GRAB'
-              : pinchClickConsumedRef.current
-                ? 'PINCH_CLICK'
-                : firstHand
-                  ? 'HOVER'
-                  : 'SCANNING';
+            const drawState: JarvisGestureState = firstHand ? gestureRef.current : 'SCANNING';
             drawSkeletonOverlay(firstHand, drawState, isMirrored);
           }
 
@@ -1164,6 +1513,14 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
       active: activeTab === 'games',
       onClick: () => handleFeatureLaunch('games'),
       tone: 'bg-amber-600/75 border-amber-300',
+    },
+    {
+      id: 'build',
+      label: 'Build',
+      icon: <Hammer className="w-5 h-5 text-cyan-200" />,
+      active: activeTab === 'build',
+      onClick: () => handleFeatureLaunch('build'),
+      tone: 'bg-cyan-600/70 border-cyan-300',
     },
     {
       id: 'dev',
@@ -1571,6 +1928,74 @@ export const JarvisHandHud: React.FC<JarvisHandHudProps> = ({
                   {m === 'browser-cv' ? 'HD Camera' : m === 'python-opencv' ? 'Python CV' : 'Drag Only'}
                 </button>
               ))}
+            </div>
+
+            {/* Live Hand Motion Settings (Verified & Persisted) */}
+            <div className="pt-2 border-t border-white/15 space-y-2 text-[11px]">
+              <div className="flex items-center justify-between">
+                <span className="font-extrabold text-cyan-200">Hand Motion Tuning</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMotionSettings(DEFAULT_MOTION_SETTINGS);
+                    try { localStorage.setItem(MOTION_SETTINGS_KEY, JSON.stringify(DEFAULT_MOTION_SETTINGS)); } catch {}
+                  }}
+                  className="text-[10px] text-slate-300 underline cursor-pointer"
+                >
+                  Reset
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                <label className="space-y-0.5">
+                  <div className="flex justify-between"><span>Speed</span><span className="font-mono">{motionSettings.sensitivity.toFixed(1)}x</span></div>
+                  <input type="range" min={0.5} max={2.0} step={0.1} value={motionSettings.sensitivity} onChange={e => updateMotionSetting('sensitivity', Number(e.target.value))} className="w-full accent-cyan-400" />
+                </label>
+                <label className="space-y-0.5">
+                  <div className="flex justify-between"><span>Smooth</span><span className="font-mono">{Math.round(motionSettings.smoothing * 100)}%</span></div>
+                  <input type="range" min={0.15} max={0.85} step={0.05} value={motionSettings.smoothing} onChange={e => updateMotionSetting('smoothing', Number(e.target.value))} className="w-full accent-cyan-400" />
+                </label>
+                <label className="space-y-0.5">
+                  <div className="flex justify-between"><span>Pinch Easy</span><span className="font-mono">{motionSettings.pinchThreshold.toFixed(2)}</span></div>
+                  <input type="range" min={0.25} max={0.65} step={0.01} value={motionSettings.pinchThreshold} onChange={e => updateMotionSetting('pinchThreshold', Number(e.target.value))} className="w-full accent-amber-400" />
+                </label>
+                <label className="space-y-0.5">
+                  <div className="flex justify-between"><span>Hold Click</span><span className="font-mono">{motionSettings.dwellMs}ms</span></div>
+                  <input type="range" min={350} max={1500} step={50} value={motionSettings.dwellMs} onChange={e => updateMotionSetting('dwellMs', Number(e.target.value))} className="w-full accent-emerald-400" />
+                </label>
+              </div>
+              <label className="block space-y-0.5">
+                <div className="flex justify-between"><span>Screen Reach Margin</span><span className="font-mono">{Math.round(motionSettings.reachMargin * 100)}%</span></div>
+                <input type="range" min={0.05} max={0.28} step={0.01} value={motionSettings.reachMargin} onChange={e => updateMotionSetting('reachMargin', Number(e.target.value))} className="w-full accent-cyan-400" />
+              </label>
+
+              {/* Idle Hand Movie-Action VFX Controls */}
+              <div className="pt-1.5 border-t border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 font-bold text-amber-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={motionSettings.movieVfxEnabled}
+                      onChange={e => updateMotionSetting('movieVfxEnabled', e.target.checked)}
+                      className="accent-amber-400"
+                    />
+                    <span>Idle Movie-Action VFX</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => triggerRandomMovieAction(0.5, 0.45)}
+                    className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-500 to-fuchsia-500 text-slate-950 font-extrabold text-[10px] cursor-pointer"
+                  >
+                    Trigger Now
+                  </button>
+                </div>
+                <label className="block space-y-0.5">
+                  <div className="flex justify-between text-slate-300">
+                    <span>Wait before action{activeMovieAction ? ` · ${activeMovieAction}` : ''}</span>
+                    <span className="font-mono">{motionSettings.idleVfxSec.toFixed(1)}s</span>
+                  </div>
+                  <input type="range" min={1.2} max={5.0} step={0.2} value={motionSettings.idleVfxSec} onChange={e => updateMotionSetting('idleVfxSec', Number(e.target.value))} className="w-full accent-amber-400" />
+                </label>
+              </div>
             </div>
 
             {availableCameras.length > 1 && mode === 'browser-cv' && (

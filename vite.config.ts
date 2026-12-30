@@ -23,6 +23,9 @@ export default defineConfig({
       ],
       manifest: false,
       workbox: {
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         globIgnores: [
           '**/mediapipe-wasm/**',
@@ -68,7 +71,7 @@ export default defineConfig({
     }),
   ],
   build: {
-    target: 'es2020',
+    target: 'es2019',
     rollupOptions: {
       output: {
         manualChunks: {

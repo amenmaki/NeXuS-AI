@@ -16,12 +16,26 @@ import {
   Unplug,
   X,
   Code2,
-  ShieldCheck
+  ShieldCheck,
+  Monitor,
+  Tablet,
+  RotateCw,
+  RefreshCw,
+  Download,
+  Mic,
+  Volume2,
+  CalendarClock
 } from 'lucide-react';
 import { MarkdownMessage } from './MarkdownMessage';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import { LATEST_BUILD_HTML_KEY } from './BuildStudioTab';
+import {
+  getWeeklyUpdateStatus,
+  forceCheckNexusUpdate,
+  WeeklyUpdateStatus
+} from '../utils/autoUpdate';
 
-type PortalTarget = 'apk' | 'web' | 'adb';
+type PortalTarget = 'apk' | 'web' | 'adb' | 'test' | 'jarvis';
 
 interface UsbDeviceInfo {
   productName: string;
@@ -57,11 +71,32 @@ const QUICK_DEV_PROMPTS: Record<PortalTarget, string[]> = {
     'Stream live AndroidRuntime crash logs and inspect APK install failures',
     'Forward local web dev port 3000 over USB using adb reverse',
   ],
+  test: [
+    'Check responsive layout breakpoints across 390px phone and 768px tablet',
+    'Audit touch target sizes and safe-area padding on mobile screens',
+    'Test PWA offline cache behavior and reload recovery',
+  ],
+  jarvis: [
+    'Customize Android VoiceInteractionService wake-word sensitivity',
+    'Configure Windows PyAutoGUI global hotkey pause/resume shortcut',
+    'Set up iOS Back Tap shortcut to launch NeXuS Talk Live instantly',
+  ],
 };
 
 export const DevPortalStudio: React.FC = () => {
   const isOnline = useOnlineStatus();
-  const [target, setTarget] = useState<PortalTarget>('apk');
+  const [target, setTarget] = useState<PortalTarget>(() => {
+    try {
+      const pending = sessionStorage.getItem('nexus_dev_initial_tab');
+      if (pending === 'test' || pending === 'jarvis' || pending === 'web' || pending === 'adb' || pending === 'apk') {
+        sessionStorage.removeItem('nexus_dev_initial_tab');
+        return pending;
+      }
+    } catch {
+      // ignore
+    }
+    return 'apk';
+  });
 
   // Ephemeral Agentic API key: kept strictly in React RAM — NEVER saved to localStorage/Firestore
   const [agenticKey, setAgenticKey] = useState<string>('');
@@ -80,6 +115,35 @@ export const DevPortalStudio: React.FC = () => {
   const [agentError, setAgentError] = useState<string | null>(null);
   const [agentResult, setAgentResult] = useState<AgenticResponse | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Live App Test Screen simulator state
+  const [simSource, setSimSource] = useState<'build' | 'live' | 'url'>(() => {
+    try {
+      return localStorage.getItem(LATEST_BUILD_HTML_KEY) ? 'build' : 'live';
+    } catch {
+      return 'live';
+    }
+  });
+  const [simDevice, setSimDevice] = useState<'phone' | 'tablet' | 'desktop'>('phone');
+  const [simLandscape, setSimLandscape] = useState(false);
+  const [simZoom, setSimZoom] = useState<number>(85);
+  const [simCustomUrl, setSimCustomUrl] = useState<string>('');
+  const [simReloadKey, setSimReloadKey] = useState<number>(0);
+
+  // Weekly Auto-Update status
+  const [updateStatus, setUpdateStatus] = useState<WeeklyUpdateStatus>(() => getWeeklyUpdateStatus());
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+
+  // Custom Jarvis Outside-App Wake settings
+  const [wakePhrase, setWakePhrase] = useState<string>(() => {
+    try {
+      return localStorage.getItem('nexus_custom_wake_phrase') || 'Hey NeXuS';
+    } catch {
+      return 'Hey NeXuS';
+    }
+  });
+  const [jarvisPlatform, setJarvisPlatform] = useState<'desktop' | 'android' | 'ios'>('desktop');
 
   const handleCopyText = (id: string, text: string) => {
     navigator.clipboard.writeText(text).catch(() => {});
@@ -172,7 +236,7 @@ export const DevPortalStudio: React.FC = () => {
 
       const projectContext = [
         target === 'apk'
-          ? 'Android Gradle App: applicationId=com.example, minSdk=24, targetSdk=36, Jetpack Compose, Room, Firebase AI, debug/release signing in app/build.gradle.kts.'
+          ? 'Android Gradle App: applicationId=com.example, minSdk=27 (Android 8.1 Oreo+), targetSdk=36, Jetpack Compose, Room, Firebase AI, debug/release signing in app/build.gradle.kts.'
           : target === 'adb'
             ? 'USB ADB Bridge Debugging for Android APK & WebView/PWA port 3000 reverse tunneling.'
             : 'Full-Stack Web Workspace: React 19, Vite 6, Tailwind v4, Express 5, TypeScript, PWA Service Worker.',
@@ -289,6 +353,30 @@ export const DevPortalStudio: React.FC = () => {
               <Usb className="w-3.5 h-3.5" />
               <span>USB Debug</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setTarget('test')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                target === 'test'
+                  ? 'bg-amber-500 text-slate-950 shadow'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>Test Screen</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTarget('jarvis')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                target === 'jarvis'
+                  ? 'bg-fuchsia-600 text-white shadow'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Mic className="w-3.5 h-3.5" />
+              <span>Jarvis Wake</span>
+            </button>
           </div>
 
           {/* AGENTIC BUTTON */}
@@ -384,6 +472,358 @@ export const DevPortalStudio: React.FC = () => {
         </div>
       )}
 
+      {/* Weekly Self-Update Status Bar */}
+      <div className="bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-800 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-md">
+        <div className="flex items-center gap-2.5 text-xs">
+          <CalendarClock className="w-4 h-4 text-emerald-500 shrink-0" />
+          <div>
+            <div className="font-extrabold text-slate-900 dark:text-white">
+              Automatic Weekly Self-Update (Every 7 Days)
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {updateStatus.lastCheckedAt
+                ? `Last checked: ${new Date(updateStatus.lastCheckedAt).toLocaleDateString()} · Next auto-update: ${new Date(updateStatus.nextScheduledAt).toLocaleDateString()}`
+                : `Next automatic weekly update: ${new Date(updateStatus.nextScheduledAt).toLocaleDateString()}`}
+              {updateMessage ? ` · ${updateMessage}` : ''}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={checkingUpdate}
+          onClick={async () => {
+            setCheckingUpdate(true);
+            setUpdateMessage(null);
+            const res = await forceCheckNexusUpdate();
+            setUpdateStatus(res.status);
+            setUpdateMessage(res.updated ? 'Update found! Reloading...' : 'Already on latest version.');
+            setCheckingUpdate(false);
+          }}
+          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+          <span>{checkingUpdate ? 'Checking...' : 'Check Now'}</span>
+        </button>
+      </div>
+
+      {/* LIVE APP TEST SCREEN SIMULATOR */}
+      {target === 'test' && (() => {
+        const buildHtml = (() => {
+          try {
+            return localStorage.getItem(LATEST_BUILD_HTML_KEY) || '';
+          } catch {
+            return '';
+          }
+        })();
+        const baseW = simDevice === 'phone' ? (simLandscape ? 780 : 390) : simDevice === 'tablet' ? (simLandscape ? 1024 : 768) : 1120;
+        const baseH = simDevice === 'phone' ? (simLandscape ? 390 : 720) : simDevice === 'tablet' ? (simLandscape ? 680 : 880) : 680;
+        const scale = simDevice === 'desktop' ? 1 : simZoom / 100;
+
+        return (
+          <div className="bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Monitor className="w-4 h-4 text-amber-500" />
+                  <span>Interactive App Test Screen</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Preview and touch-test your Build Studio app, live NeXuS workspace, or any HTTPS URL on Phone, Tablet, or Desktop sizes.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800 text-xs">
+                  {(['build', 'live', 'url'] as const).map(s => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setSimSource(s)}
+                      className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                        simSource === s ? 'bg-amber-500 text-slate-950' : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {s === 'build' ? 'Build App' : s === 'live' ? 'Live NeXuS' : 'Custom URL'}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
+                  {[
+                    { id: 'phone' as const, icon: <Smartphone className="w-3.5 h-3.5" />, label: 'Phone' },
+                    { id: 'tablet' as const, icon: <Tablet className="w-3.5 h-3.5" />, label: 'Tablet' },
+                    { id: 'desktop' as const, icon: <Monitor className="w-3.5 h-3.5" />, label: 'Desktop' },
+                  ].map(d => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => setSimDevice(d.id)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
+                        simDevice === d.id ? 'bg-cyan-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {d.icon}
+                      <span className="hidden sm:inline">{d.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {simDevice !== 'desktop' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSimLandscape(v => !v)}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      <span>{simLandscape ? 'Landscape' : 'Portrait'}</span>
+                    </button>
+                    <select
+                      value={simZoom}
+                      onChange={e => setSimZoom(Number(e.target.value))}
+                      className="px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white"
+                    >
+                      <option value={65}>65%</option>
+                      <option value={85}>85%</option>
+                      <option value={100}>100%</option>
+                    </select>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setSimReloadKey(k => k + 1)}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Reload
+                </button>
+              </div>
+            </div>
+
+            {simSource === 'url' && (
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  value={simCustomUrl}
+                  onChange={e => setSimCustomUrl(e.target.value)}
+                  placeholder="https://example.com (must allow iframe preview)"
+                  className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSimReloadKey(k => k + 1)}
+                  className="px-4 py-2 rounded-xl bg-cyan-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Load
+                </button>
+              </div>
+            )}
+
+            <div className="w-full min-h-[540px] rounded-2xl bg-slate-900 border border-slate-700 p-4 flex items-center justify-center overflow-auto">
+              <div
+                style={{
+                  width: simDevice === 'desktop' ? '100%' : `${Math.round(baseW * scale)}px`,
+                  height: `${Math.round(baseH * scale)}px`,
+                }}
+                className={`relative bg-white overflow-hidden shadow-2xl transition-all duration-200 ${
+                  simDevice === 'phone'
+                    ? 'rounded-[36px] border-[10px] border-slate-800 ring-2 ring-cyan-500/40'
+                    : simDevice === 'tablet'
+                      ? 'rounded-[24px] border-[10px] border-slate-800 ring-2 ring-indigo-500/40'
+                      : 'rounded-xl border border-slate-700'
+                }`}
+              >
+                {simSource === 'build' ? (
+                  buildHtml ? (
+                    <iframe
+                      key={`build_${simReloadKey}`}
+                      title="Build Studio Test Screen"
+                      srcDoc={buildHtml}
+                      sandbox="allow-scripts allow-forms allow-modals"
+                      className="w-full h-full border-0 bg-white"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-slate-950 text-slate-300 gap-2">
+                      <Sparkles className="w-6 h-6 text-cyan-400" />
+                      <p className="text-sm font-bold text-white">No Build App Saved Yet</p>
+                      <p className="text-xs">Open the Build tab to create an app, then come back here to test it across devices.</p>
+                    </div>
+                  )
+                ) : simSource === 'live' ? (
+                  <iframe
+                    key={`live_${simReloadKey}`}
+                    title="Live NeXuS Test Screen"
+                    src="/"
+                    className="w-full h-full border-0 bg-slate-950"
+                  />
+                ) : (
+                  <iframe
+                    key={`url_${simReloadKey}`}
+                    title="Custom URL Test Screen"
+                    src={simCustomUrl.trim() || 'about:blank'}
+                    sandbox="allow-scripts allow-same-origin allow-forms"
+                    className="w-full h-full border-0 bg-white"
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* CUSTOM JARVIS OUTSIDE-APP WAKE & DEVICE CONTROL HUB */}
+      {target === 'jarvis' && (() => {
+        const cleanWake = wakePhrase.trim() || 'Hey NeXuS';
+        const appUrl = typeof window !== 'undefined' ? window.location.origin : 'https://ais-pre-iaemgbnnd4ceizpqvepl7d-77442611407.europe-west3.run.app';
+        const desktopCmd = `pip install opencv-python mediapipe pyautogui SpeechRecognition pyaudio pyttsx3 && python nexus_nexula_windows.py --wake "${cleanWake}" --voice --app-url "${appUrl}"`;
+        const voiceOnlyCmd = `python nexus_nexula_windows.py --wake "${cleanWake}" --voice --no-camera --app-url "${appUrl}"`;
+        const androidTermuxCmd = `pkg install python && termux-open-url "${appUrl}"`;
+
+        return (
+          <div className="bg-white dark:bg-[#0f1629] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5 shadow-xl">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Mic className="w-5 h-5 text-fuchsia-500" />
+                  <span>Custom Jarvis Wake &amp; Whole-Device Control</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl">
+                  Wake NeXuS from outside the app on your Desktop, Android phone/tablet, or iPhone/iPad. Web browsers cannot listen in the background on their own, so install the companion script or OS trigger below for true hands-free system control.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                  Your Custom Wake Phrase
+                </label>
+                <input
+                  type="text"
+                  value={wakePhrase}
+                  onChange={e => {
+                    setWakePhrase(e.target.value);
+                    try {
+                      localStorage.setItem('nexus_custom_wake_phrase', e.target.value);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  placeholder="Hey NeXuS"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-fuchsia-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                  Target Device
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {([
+                    { id: 'desktop', label: 'PC / Mac / Linux' },
+                    { id: 'android', label: 'Android / Tab' },
+                    { id: 'ios', label: 'iPhone / iPad' },
+                  ] as const).map(p => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setJarvisPlatform(p.id)}
+                      className={`py-2.5 rounded-xl text-xs font-bold border cursor-pointer ${
+                        jarvisPlatform === p.id
+                          ? 'bg-fuchsia-600 text-white border-fuchsia-400'
+                          : 'bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {jarvisPlatform === 'desktop' && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-extrabold text-fuchsia-600 dark:text-fuchsia-300 flex items-center gap-1.5">
+                    <Volume2 className="w-4 h-4" />
+                    <span>Outside-App Voice Wake + Hand Desktop Controller</span>
+                  </div>
+                  <a
+                    href="/nexus_nexula_windows.py"
+                    download="nexus_nexula_windows.py"
+                    className="px-3.5 py-1.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download Desktop Jarvis (.py)
+                  </a>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  Supports <strong>&ldquo;{cleanWake}&rdquo;</strong> / <strong>&ldquo;Jarvis&rdquo;</strong> voice wake word to launch NeXuS, open apps (Chrome, YouTube, Calculator, Notes), adjust volume, play/pause media, take screenshots, scroll, click, lock screen, AND hand-gesture mouse control!
+                </p>
+                <div className="space-y-2">
+                  {[
+                    { id: 'j_full', label: 'Run Voice Wake + Hand Camera Control', cmd: desktopCmd },
+                    { id: 'j_voice', label: 'Run Voice Wake-Word Only (No Camera)', cmd: voiceOnlyCmd },
+                  ].map(item => (
+                    <div key={item.id} className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-bold text-slate-500">{item.label}</div>
+                        <code className="text-[11px] font-mono text-cyan-700 dark:text-cyan-300 block truncate">{item.cmd}</code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(item.id, item.cmd)}
+                        className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                      >
+                        {copiedId === item.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {jarvisPlatform === 'android' && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-3 text-xs text-slate-700 dark:text-slate-300">
+                <div className="font-extrabold text-emerald-600 dark:text-emerald-300">
+                  Android Phone &amp; Tablet — Outside-App Wake Setup (Android 8.1+)
+                </div>
+                <ol className="list-decimal pl-5 space-y-1.5 leading-relaxed">
+                  <li>Install the <strong>NeXuS APK</strong> from this project (includes <code className="font-mono">VoiceInteractionService</code>, <code className="font-mono">NexusWakeWordService</code>, and <code className="font-mono">AccessibilityService</code> inside <code className="font-mono">app/</code>).</li>
+                  <li>Open Android <strong>Settings → Apps → Default Apps → Digital Assistant App</strong> and select <strong>NeXuS</strong>.</li>
+                  <li>Enable <strong>Display Over Other Apps</strong> and <strong>Accessibility</strong> so the floating Jarvis orb works over Reels, Home Screen, and other apps.</li>
+                  <li>No APK yet? Use <strong>MacroDroid / Tasker</strong>: Trigger = Hotword/Shake/Side Button → Action = <em>Open URL</em> <code className="font-mono">{appUrl}</code>.</li>
+                </ol>
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <code className="text-[11px] font-mono text-cyan-700 dark:text-cyan-300 truncate">{androidTermuxCmd}</code>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText('j_termux', androidTermuxCmd)}
+                    className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                  >
+                    {copiedId === 'j_termux' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {jarvisPlatform === 'ios' && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-3 text-xs text-slate-700 dark:text-slate-300">
+                <div className="font-extrabold text-cyan-600 dark:text-cyan-300">
+                  iPhone &amp; iPad — Instant Outside-App Wake Shortcut
+                </div>
+                <ol className="list-decimal pl-5 space-y-1.5 leading-relaxed">
+                  <li>Open Apple <strong>Shortcuts</strong> and create a new shortcut named <strong>{cleanWake}</strong>.</li>
+                  <li>Add action: <strong>Open URLs</strong> → paste <code className="font-mono">{appUrl}</code>.</li>
+                  <li>Go to <strong>Settings → Accessibility → Touch → Back Tap</strong> (or <strong>Action Button</strong>) and assign your <strong>{cleanWake}</strong> shortcut.</li>
+                  <li>Now say <em>&ldquo;Siri, {cleanWake}&rdquo;</em> or double-tap the back of your phone from anywhere to wake NeXuS immediately!</li>
+                </ol>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {target !== 'test' && target !== 'jarvis' && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: USB ADB Bridge + Workspace Target Details */}
         <div className="lg:col-span-5 space-y-5">
@@ -663,6 +1103,7 @@ export const DevPortalStudio: React.FC = () => {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 };

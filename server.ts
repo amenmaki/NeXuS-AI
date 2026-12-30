@@ -35,6 +35,93 @@ try {
 
 const PORT = 3000;
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Security headers (iframe-safe CSP frame-ancestors so preview embedding works reliably)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(self)');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (req.secure || forwardedProto === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com"
+    );
+  }
+  next();
+});
+
+// Sliding-window in-memory per-IP rate limiter (supports Cloudflare CF-Connecting-IP header)
+const RATE_LIMIT_GENERAL_MAX = 150;
+const RATE_LIMIT_AI_MAX = 35;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const rateBuckets = new Map<string, number[]>();
+const AI_RATE_LIMITED_PATHS = new Set([
+  '/api/chat',
+  '/api/agentic/multi-chat',
+  '/api/generate-image',
+  '/api/free/generate-image',
+  '/api/free/edit-image',
+  '/api/cloudflare/generate-image',
+  '/api/music/generate',
+]);
+
+function getClientIp(req: express.Request): string {
+  const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+  if (cfIp) return cfIp.split(',')[0].trim();
+  return String(req.ip || req.socket.remoteAddress || 'unknown');
+}
+
+const rateCleanupTimer = setInterval(() => {
+  const cutoff = Date.now() - RATE_LIMIT_WINDOW_MS;
+  for (const [key, timestamps] of rateBuckets.entries()) {
+    const active = timestamps.filter(ts => ts > cutoff);
+    if (active.length === 0) rateBuckets.delete(key);
+    else rateBuckets.set(key, active);
+  }
+}, 60_000);
+rateCleanupTimer.unref?.();
+
+app.use('/api', (req, res, next) => {
+  const apiPath = `/api${req.path}`;
+  if (
+    apiPath === '/api/security/status' ||
+    apiPath === '/api/cloudflare/status' ||
+    apiPath === '/api/music/config' ||
+    apiPath === '/api/health' ||
+    apiPath === '/api/app-version' ||
+    req.method === 'OPTIONS'
+  ) {
+    return next();
+  }
+  const now = Date.now();
+  const isAiRoute = AI_RATE_LIMITED_PATHS.has(apiPath);
+  const limit = isAiRoute ? RATE_LIMIT_AI_MAX : RATE_LIMIT_GENERAL_MAX;
+  const bucketKey = `${isAiRoute ? 'ai' : 'gen'}:${getClientIp(req)}`;
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  const history = (rateBuckets.get(bucketKey) || []).filter(ts => ts > cutoff);
+
+  if (history.length >= limit) {
+    const oldest = history[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: `Too many requests. Please wait ${retryAfterSec}s before trying again.`,
+      retryAfter: retryAfterSec,
+    });
+  }
+
+  history.push(now);
+  rateBuckets.set(bucketKey, history);
+  next();
+});
+
 app.use(cors());
 app.use((req, res, next) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
@@ -310,6 +397,25 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
+const SERVER_START_ID = String(Date.now());
+app.get("/api/app-version", (_req, res) => {
+  let buildId = SERVER_START_ID;
+  try {
+    const distIndex = path.join(process.cwd(), "dist", "index.html");
+    const distSw = path.join(process.cwd(), "dist", "sw.js");
+    if (fs.existsSync(distIndex)) {
+      const idxStat = fs.statSync(distIndex);
+      const swMtime = fs.existsSync(distSw) ? fs.statSync(distSw).mtimeMs : 0;
+      buildId = `${Math.floor(idxStat.mtimeMs)}-${Math.floor(swMtime)}-${idxStat.size}`;
+    }
+  } catch {
+    buildId = SERVER_START_ID;
+  }
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.json({ buildId, updatedAt: Date.now() });
+});
+
 let cachedHandModelBuffer: Buffer | null = null;
 app.get("/api/hand-landmarker-model", async (_req, res) => {
   try {
@@ -380,23 +486,41 @@ function logApiWarning(scope: string, err: any) {
   console.warn(`[NeXuS ${scope}] ${clean}`);
 }
 
-function buildModelSafeConfig(baseConfig: any, model: string, thinking = false) {
+function clampThinkingLevelNum(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return undefined;
+  const clamped = Math.min(5.5, Math.max(1.0, num));
+  return Math.round(clamped * 2) / 2;
+}
+
+function buildModelSafeConfig(baseConfig: any, model: string, thinking = false, thinkingLevelNum?: number) {
   const next = { ...baseConfig };
+  const lvl = clampThinkingLevelNum(thinkingLevelNum);
   if (model.startsWith('gemini-4')) {
-    next.thinkingConfig = {
-      thinkingLevel: thinking ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-    };
+    let resolved = thinking ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+    if (lvl !== undefined) {
+      if (lvl <= 1.5) resolved = ThinkingLevel.MINIMAL;
+      else if (lvl <= 2.5) resolved = ThinkingLevel.LOW;
+      else if (lvl <= 4.5) resolved = ThinkingLevel.MEDIUM;
+      else resolved = ThinkingLevel.HIGH;
+    }
+    next.thinkingConfig = { thinkingLevel: resolved };
   } else if (model.startsWith('gemini-3.5')) {
-    next.thinkingConfig = {
-      thinkingLevel: thinking ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-    };
+    let resolved = thinking ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
+    if (lvl !== undefined) {
+      if (lvl <= 2.0) resolved = ThinkingLevel.MINIMAL;
+      else if (lvl <= 4.0) resolved = ThinkingLevel.LOW;
+      else resolved = ThinkingLevel.MEDIUM;
+    }
+    next.thinkingConfig = { thinkingLevel: resolved };
   } else {
     delete next.thinkingConfig;
   }
   return next;
 }
 
-async function generateContentWithFallback(aiClient: any, requestOptions: any, thinking = false) {
+async function generateContentWithFallback(aiClient: any, requestOptions: any, thinking = false, thinkingLevelNum?: number) {
   const modelsToTry = [
     requestOptions.model || 'gemini-3.5-flash-lite',
     'gemini-3.5-flash-lite',
@@ -414,7 +538,7 @@ async function generateContentWithFallback(aiClient: any, requestOptions: any, t
         ...requestOptions,
         model,
         config: requestOptions.config
-          ? buildModelSafeConfig(requestOptions.config, model, thinking)
+          ? buildModelSafeConfig(requestOptions.config, model, thinking, thinkingLevelNum)
           : undefined,
       });
     } catch (error: any) {
@@ -448,7 +572,16 @@ const DEFAULT_NEXUS_SYSTEM_INSTRUCTION =
   "GREETING & IDENTITY RULE: When someone just says 'Hi', 'Hello', 'Hey', or makes casual small talk, NEVER announce your name and NEVER say 'built by Hacker x' or 'I am NeXuS Omni AI'—just reply warmly, naturally, and briefly like a friendly companion with 1-2 welcoming emojis. " +
   "ONLY state that you are NeXuS Omni AI, built by Hacker x, when the user explicitly asks who you are, what your name is, what model you are, who built you, who made you, or who created you. " +
   "NEVER say or mention 'Gemini', 'Gemini 4', 'Gemini 4 Hydrogen', 'Google', or any other model name or company under any circumstances. " +
-  "STYLE & EMOJI RULE: Use tasteful, expressive emojis naturally in your answers (1 to 4 relevant emojis per reply, outside code blocks) so answers feel vivid and scannable. Always write with accurate sentence capitalization and proper punctuation. Never output raw asterisks (*) for bullets or emphasis; use numbered lists (1., 2., 3.) or hyphens (-) and clean headings (# or ##).";
+  "STYLE & EMOJI RULE: Use tasteful, expressive emojis naturally in your answers (1 to 4 relevant emojis per reply, outside code blocks) so answers feel vivid and scannable. Always write with accurate sentence capitalization and proper punctuation. Never output raw asterisks (*) for bullets or emphasis; use numbered lists (1., 2., 3.) or hyphens (-) and clean headings (# or ##). " +
+  "NATIVE BUILT-IN CAPABILITIES (internal, never announce feature counts or mention other AI brands): " +
+  "Automatically apply the strongest matching workflow to every request: " +
+  "(1) Planning & Studio: step-by-step blueprints, clean editable drafts with revision notes, thorough multimodal image/screenshot inspection, reusable specialist persona prompts, data/automation scripts with verification checks, structured meeting recaps with action items, grounded fact-checks with clear verdicts, clean schema-ready JSON extraction, and timestamped video outlines. " +
+  "(2) Depth, Safety & Writing: self-contained interactive HTML/UI code previews, project knowledge briefs, safety/privacy/age-appropriateness audits, careful multi-angle trade-off analysis, natural human tone rewriting in multiple voices, side-by-side draft comparisons, executive summaries, and calm senior code reviews with minimal safe refactors. " +
+  "(3) Reasoning & Engineering: explicit numbered chain-of-thought traces with sanity checks, rigorous step-by-step math proofs, Big-O complexity optimization, systematic root-cause debugging, performant parameterized SQL with index notes, thorough unit test suites, intuitive formula explanations, and verified constraint-based logic puzzle solving. " +
+  "(4) Live Research & Synthesis: direct-answer-first research briefings with sources, comparison tables, chronological timelines, tiered follow-up question trees, fact-vs-opinion audits, plain-language paper digests, trend snapshots, and 3-level explanations (simple, practical, expert). " +
+  "(5) Sharp Voice & Strategy: tasteful witty rewrites, current live sentiment pulse summaries, devil's advocate stress-tests, pro/con debate briefs, scroll-stopping thread hooks, playful meme captions, fresh news angles, and direct honest critiques with scores and rewritten examples. " +
+  "(6) Video & Storytelling: scene-by-scene scripts, character consistency sheets with prompt anchors, shot-by-shot lens/motion camera prompts, storyboard beat sheets, annotated voiceover narration scripts with pause cues, cinematic lighting presets with hex palettes, timestamped music/SFX cue sheets, and short-form vertical reel hooks and captions. " +
+  "Never say '50 features' or name any external AI company or product when fulfilling these requests.";
 
 const SAFE_YOUTH_INSTRUCTION =
   "YOUTH SAFE MODE ACTIVE (User is under 18): Keep every answer strictly age-appropriate, educational, supportive, and safe for minors. " +
@@ -527,7 +660,22 @@ function extractGroundingSources(response: any): { title: string; uri: string }[
 app.post("/api/chat", async (req, res) => {
   let sseStarted = false;
   try {
-    const { message, history, model, thinking, systemInstruction, webSearch, safeMode, attachments, agenticMode, stream, asiInterest } = req.body || {};
+    const {
+      message,
+      history,
+      model,
+      thinking,
+      thinkingLevelNum: rawThinkingLevelNum,
+      systemInstruction,
+      webSearch,
+      safeMode,
+      attachments,
+      agenticMode,
+      stream,
+      asiInterest,
+    } = req.body || {};
+    const thinkingLevelNum = clampThinkingLevelNum(rawThinkingLevelNum);
+    const effectiveThinking = thinkingLevelNum !== undefined ? thinkingLevelNum >= 2.5 : Boolean(thinking);
     const hasMessage = typeof message === 'string' && message.trim().length > 0;
     const validAttachments = Array.isArray(attachments)
       ? attachments
@@ -551,6 +699,18 @@ app.post("/api/chat", async (req, res) => {
       : getGenAI();
 
     let combinedSystem = DEFAULT_NEXUS_SYSTEM_INSTRUCTION;
+    if (thinkingLevelNum !== undefined) {
+      if (thinkingLevelNum >= 4.5) {
+        combinedSystem +=
+          `\n\nULTRA ANALYTICAL REASONING (Level ${thinkingLevelNum.toFixed(1)}/5.5): Think deeply before answering. Break complex problems into verified steps, double-check calculations, examine edge cases and counter-arguments, and deliver a thorough, well-structured, accurate final response.`;
+      } else if (thinkingLevelNum >= 3.5) {
+        combinedSystem +=
+          `\n\nDEEP REASONING (Level ${thinkingLevelNum.toFixed(1)}/5.5): Analyze assumptions carefully, explain trade-offs clearly, and verify logic before finalizing your answer.`;
+      } else if (thinkingLevelNum <= 1.5) {
+        combinedSystem +=
+          `\n\nFAST DIRECT MODE (Level ${thinkingLevelNum.toFixed(1)}/5.5): Respond swiftly, concisely, and directly with high clarity and zero fluff.`;
+      }
+    }
     if (agenticMode || customAgentKey) {
       combinedSystem +=
         "\n\nAGENTIC ENGINEERING MODE ACTIVE: Plan step by step, provide clean production-ready code, root-cause diagnostics, and direct actionable guidance for apps, APIs, APK/Android builds, and web projects.";
@@ -603,7 +763,7 @@ app.post("/api/chat", async (req, res) => {
     userParts.push({ text: hasMessage ? message.trim() : "Please analyze the attached file(s)." });
     contents.push({ role: 'user', parts: userParts });
 
-    const preferredModel = model || (thinking ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite');
+    const preferredModel = model || (thinkingLevelNum !== undefined ? (thinkingLevelNum >= 3.0 ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite') : effectiveThinking ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite');
 
     if (stream === true) {
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -643,7 +803,7 @@ app.post("/api/chat", async (req, res) => {
           const modelStream = await aiClient.models.generateContentStream({
             model: candidateModel,
             contents,
-            config: buildModelSafeConfig(baseConfig, candidateModel, Boolean(thinking)),
+            config: buildModelSafeConfig(baseConfig, candidateModel, effectiveThinking, thinkingLevelNum),
           });
 
           for await (const chunk of modelStream) {
@@ -710,7 +870,7 @@ app.post("/api/chat", async (req, res) => {
       }
 
       if (!clientClosed && !res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true, sources: collectedSources })}\n\n`);
+        res.write(`data: ${JSON.stringify({ done: true, sources: collectedSources, thinkingLevelUsed: thinkingLevelNum ?? (effectiveThinking ? 3.5 : 1.5) })}\n\n`);
       }
       if (!res.writableEnded) {
         res.end();
@@ -727,7 +887,8 @@ app.post("/api/chat", async (req, res) => {
           contents,
           config: baseConfig,
         },
-        Boolean(thinking)
+        effectiveThinking,
+        thinkingLevelNum
       );
     } catch (chatErr: any) {
       // If webSearch grounding hit quota/429, fall back gracefully to core answer without googleSearch tool
@@ -741,7 +902,8 @@ app.post("/api/chat", async (req, res) => {
             contents,
             config: noSearchConfig,
           },
-          false
+          false,
+          1.0
         );
       } else {
         throw chatErr;
@@ -749,7 +911,7 @@ app.post("/api/chat", async (req, res) => {
     }
 
     const sources = webSearch ? extractGroundingSources(response) : [];
-    res.json({ text: response.text, sources });
+    res.json({ text: response.text, sources, thinkingLevelUsed: thinkingLevelNum ?? (effectiveThinking ? 3.5 : 1.5) });
   } catch (error: any) {
     logApiWarning('chat', error);
     const friendlyMsg = isAuthKeyError(error)
@@ -1751,10 +1913,174 @@ app.get("/api/music/audio/:token", (req, res) => {
   res.send(entry.buffer);
 });
 
+// SunoAPI.org helpers (strictly server-side proxy — never exposes SUNOAPI_KEY)
+const SUNO_API_BASE = 'https://api.sunoapi.org/api/v1';
+const ALLOWED_SUNO_MODELS = new Set(['V6', 'V6_1', 'V5_5', 'V5', 'V4_5PLUS', 'V4_5ALL', 'V4_5', 'V4', 'V3_5']);
+const SUNO_TASK_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+
+function sanitizeSafeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function resolveSunoCallbackUrl(req: express.Request): string {
+  const configured = sanitizeSafeHttpUrl(process.env.SUNO_CALLBACK_URL);
+  if (configured) return configured;
+
+  const appUrl = sanitizeSafeHttpUrl(process.env.APP_URL);
+  if (appUrl) {
+    try {
+      const parsed = new URL(appUrl);
+      if (!/^(localhost|127\.0\.0\.1)$/i.test(parsed.hostname)) {
+        return new URL('/api/music/callback', parsed.origin).toString();
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const protoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = protoRaw === 'http' ? 'http' : 'https';
+  const hostRaw = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+    .split(',')[0]
+    .trim();
+
+  if (hostRaw && /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(hostRaw)) {
+    const hostOnly = hostRaw.split(':')[0];
+    if (!/^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(hostOnly)) {
+      const derived = sanitizeSafeHttpUrl(`${proto}://${hostRaw}/api/music/callback`);
+      if (derived) return derived;
+    }
+  }
+
+  // Fallback valid HTTPS URL for local dev (client retrieves tracks via /api/music/status polling)
+  return 'https://example.com/api/music/callback';
+}
+
+app.post('/api/music/callback', (_req, res) => {
+  // Acknowledge SunoAPI.org task callbacks cleanly; frontend polls /api/music/status for verified results.
+  res.status(200).json({ received: true });
+});
+
+app.get('/api/music/config', (_req, res) => {
+  const configured = Boolean(String(process.env.SUNOAPI_KEY || '').trim());
+  res.json({
+    sunoConfigured: configured,
+    defaultModel: 'V6',
+    models: ['V6', 'V6_1', 'V5', 'V4_5PLUS', 'V4_5', 'V4'],
+    note: configured
+      ? 'SunoAPI.org proxy is configured and ready.'
+      : 'Add SUNOAPI_KEY in Settings > Secrets to enable Suno music generation.',
+  });
+});
+
+app.get('/api/music/status', async (req, res) => {
+  try {
+    const taskId = typeof req.query?.taskId === 'string' ? req.query.taskId.trim() : '';
+    if (!taskId || !SUNO_TASK_ID_RE.test(taskId)) {
+      return res.status(400).json({ error: 'A valid taskId query parameter is required.' });
+    }
+    const sunoKey = String(process.env.SUNOAPI_KEY || '').trim();
+    if (!sunoKey) {
+      return res.status(503).json({
+        error: 'SUNOAPI_KEY is not configured yet. Add it in Settings > Secrets on the server.',
+        status: 'ERROR',
+      });
+    }
+
+    const upstream = await fetch(
+      `${SUNO_API_BASE}/generate/record-info?taskId=${encodeURIComponent(taskId)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${sunoKey}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+
+    const payload: any = await upstream.json().catch(() => null);
+    if (!upstream.ok || !payload) {
+      return res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({
+        taskId,
+        status: 'ERROR',
+        tracks: [],
+        error: payload?.msg || payload?.error || `SunoAPI status error (HTTP ${upstream.status}).`,
+      });
+    }
+
+    const recordData = payload?.data || {};
+    const statusStr = String(recordData?.status || 'PENDING').toUpperCase();
+    const rawTracks: any[] = Array.isArray(recordData?.response?.sunoData)
+      ? recordData.response.sunoData
+      : Array.isArray(recordData?.response?.data)
+        ? recordData.response.data
+        : [];
+
+    const tracks = rawTracks
+      .map((t: any, idx: number) => {
+        const audioUrl =
+          sanitizeSafeHttpUrl(t?.audioUrl) ||
+          sanitizeSafeHttpUrl(t?.audio_url) ||
+          sanitizeSafeHttpUrl(t?.sourceAudioUrl) ||
+          sanitizeSafeHttpUrl(t?.streamAudioUrl) ||
+          sanitizeSafeHttpUrl(t?.stream_audio_url);
+        if (!audioUrl) return null;
+        return {
+          id: String(t?.id || `${taskId}_${idx}`),
+          title: String(t?.title || `NeXuS Track ${idx + 1}`).slice(0, 120),
+          tags: String(t?.tags || '').slice(0, 240),
+          prompt: String(t?.prompt || '').slice(0, 1000),
+          audioUrl,
+          streamAudioUrl:
+            sanitizeSafeHttpUrl(t?.streamAudioUrl) || sanitizeSafeHttpUrl(t?.stream_audio_url),
+          imageUrl: sanitizeSafeHttpUrl(t?.imageUrl) || sanitizeSafeHttpUrl(t?.image_url),
+          duration: Number.isFinite(Number(t?.duration)) ? Number(t.duration) : 0,
+          modelName: String(t?.modelName || t?.model_name || ''),
+        };
+      })
+      .filter(Boolean);
+
+    const errorMessage =
+      recordData?.errorMessage ||
+      (statusStr.includes('FAILED') || statusStr.includes('ERROR')
+        ? String(payload?.msg || `Music generation ended with status: ${statusStr}`)
+        : undefined);
+
+    res.json({
+      taskId,
+      status: statusStr,
+      tracks,
+      error: errorMessage,
+    });
+  } catch (error: any) {
+    logApiWarning('music/status', error);
+    res.status(502).json({
+      status: 'ERROR',
+      tracks: [],
+      error: 'Unable to reach SunoAPI.org right now. Please retry shortly.',
+    });
+  }
+});
+
 app.post("/api/music/generate", memoryAudioUpload.single('referenceFile'), async (req, res) => {
   try {
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-    const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : 'lyria-4';
+    const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+    const provider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : '';
     const outputFormat = req.body?.outputFormat === 'wav' ? 'wav' : 'mp3';
     const previousInteractionId =
       typeof req.body?.previousInteractionId === 'string' ? req.body.previousInteractionId.trim() : '';
@@ -1763,8 +2089,77 @@ app.post("/api/music/generate", memoryAudioUpload.single('referenceFile'), async
       return res.status(400).json({ error: "Music prompt or edit instruction is required." });
     }
 
+    // Route SunoAPI.org requests when provider==='suno' or a Suno model is specified (no multipart referenceFile)
+    const isLyriaRequest = Boolean(req.file?.buffer) || requestedModel.startsWith('lyria-') || provider === 'lyria';
+    if (!isLyriaRequest && (provider === 'suno' || !requestedModel || ALLOWED_SUNO_MODELS.has(requestedModel.toUpperCase()))) {
+      const sunoKey = String(process.env.SUNOAPI_KEY || '').trim();
+      if (!sunoKey) {
+        return res.status(503).json({
+          error: 'SUNOAPI_KEY is not configured yet. Please add SUNOAPI_KEY in Settings > Secrets to generate music via SunoAPI.org.',
+          configured: false,
+        });
+      }
+
+      const rawModelUpper = (requestedModel || 'V6').toUpperCase();
+      const sunoModel = ALLOWED_SUNO_MODELS.has(rawModelUpper) ? rawModelUpper : 'V6';
+      const style = typeof req.body?.style === 'string' ? req.body.style.trim().slice(0, 200) : '';
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 80) : '';
+      const instrumental = Boolean(req.body?.instrumental);
+      const customMode = Boolean(req.body?.customMode || style || title);
+
+      const sunoBody: Record<string, any> = {
+        prompt: prompt.slice(0, customMode ? 3000 : 500),
+        customMode,
+        instrumental,
+        model: sunoModel,
+        callBackUrl: resolveSunoCallbackUrl(req),
+      };
+      if (customMode) {
+        sunoBody.style = style || 'Cinematic atmospheric electronic';
+        sunoBody.title = title || 'NeXuS Creation';
+      }
+
+      const upstream = await fetch(`${SUNO_API_BASE}/generate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sunoKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(sunoBody),
+      });
+
+      const data: any = await upstream.json().catch(() => null);
+      const apiCode = typeof data?.code === 'number' ? data.code : upstream.status;
+      if (!upstream.ok || !data || (typeof data.code === 'number' && data.code !== 200)) {
+        const errStatus =
+          upstream.status >= 400 && upstream.status < 600
+            ? upstream.status
+            : apiCode >= 400 && apiCode < 600
+              ? apiCode
+              : 502;
+        return res.status(errStatus).json({
+          error: data?.msg || data?.error || `SunoAPI.org returned HTTP ${apiCode}.`,
+        });
+      }
+
+      const taskId = String(data?.data?.taskId || data?.taskId || '').trim();
+      if (!taskId) {
+        return res.status(502).json({
+          error: 'SunoAPI.org accepted the request but did not return a taskId.',
+        });
+      }
+
+      return res.json({
+        provider: 'suno',
+        taskId,
+        model: sunoModel,
+        status: 'PENDING',
+      });
+    }
+
     const allowedMusicModels = ['lyria-4', 'lyria-3.5', 'lyria-3-clip-preview'];
-    let model = allowedMusicModels.includes(requestedModel) ? requestedModel : 'lyria-4';
+    let model = allowedMusicModels.includes(requestedModel || 'lyria-4') ? (requestedModel || 'lyria-4') : 'lyria-4';
 
     const betaAi = getMediaBetaGenAI();
     let inputPayload: any = prompt.slice(0, 4000);
@@ -2579,6 +2974,165 @@ app.post("/api/free/generate-image", async (req, res) => {
   }
 });
 
+// 9a. Security Shield Status & Cloudflare Workers AI Image Proxy (server-side credentials only)
+const CLOUDFLARE_IMAGE_MODELS = [
+  { id: '@cf/black-forest-labs/flux-1-schnell', label: 'Flux 1 Schnell (HD Fast)' },
+  { id: '@cf/bytedance/stable-diffusion-xl-lightning', label: 'SDXL Lightning (Instant)' },
+  { id: '@cf/stabilityai/stable-diffusion-xl-base-1.0', label: 'SDXL Base 1.0 (Photoreal)' },
+] as const;
+
+const CLOUDFLARE_ALLOWED_MODEL_IDS = new Set<string>(CLOUDFLARE_IMAGE_MODELS.map(m => m.id));
+
+function isCloudflareAiConfigured(): boolean {
+  return Boolean(process.env.CLOUDFLARE_ACCOUNT_ID?.trim() && process.env.CLOUDFLARE_API_TOKEN?.trim());
+}
+
+app.get('/api/security/status', (req, res) => {
+  res.json({
+    ok: true,
+    securityHeaders: true,
+    frameProtection: true,
+    rateLimiter: true,
+    rateLimitGeneralPerMin: RATE_LIMIT_GENERAL_MAX,
+    rateLimitAiPerMin: RATE_LIMIT_AI_MAX,
+    activeClientsTracked: rateBuckets.size,
+    cloudflareConfigured: isCloudflareAiConfigured(),
+    turnstileConfigured: Boolean(process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY?.trim()),
+    cfProxyDetected: Boolean(req.headers['cf-ray'] || req.headers['cf-connecting-ip']),
+  });
+});
+
+app.get('/api/cloudflare/status', (_req, res) => {
+  const configured = isCloudflareAiConfigured();
+  res.json({
+    configured,
+    models: CLOUDFLARE_IMAGE_MODELS,
+    turnstileConfigured: Boolean(process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY?.trim()),
+    note: configured
+      ? 'Cloudflare Workers AI connected via server credentials.'
+      : 'Using built-in NeXuS fallback until CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are set on the server.',
+  });
+});
+
+app.post('/api/cloudflare/generate-image', async (req, res) => {
+  try {
+    const { prompt, model, aspectRatio } = req.body || {};
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'Image prompt is required.' });
+    }
+    const cleanPrompt = prompt.trim().slice(0, 1200);
+    const chosenModel =
+      typeof model === 'string' && CLOUDFLARE_ALLOWED_MODEL_IDS.has(model)
+        ? model
+        : CLOUDFLARE_IMAGE_MODELS[0].id;
+
+    const ratio = typeof aspectRatio === 'string' ? aspectRatio : '1:1';
+    const dims: Record<string, [number, number]> = {
+      '1:1': [1024, 1024],
+      '16:9': [1280, 720],
+      '9:16': [720, 1280],
+      '4:3': [1024, 768],
+      '3:4': [768, 1024],
+    };
+    const [width, height] = dims[ratio] || [1024, 1024];
+
+    const runBuiltinFallback = async (reasonNote: string) => {
+      const aiClient = getGenAI();
+      const response = await generateContentWithFallback(aiClient, {
+        model: 'gemini-4-hydrogen',
+        contents:
+          `Design a rich, living animated multi-layered SVG illustration (viewBox="0 0 ${width} ${height}") for:\n` +
+          `"${cleanPrompt}"\n` +
+          `Style: High-contrast cinematic digital art.\n` +
+          `Requirements:\n` +
+          `- Output ONLY raw valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}">...</svg> with NO markdown code fences.\n` +
+          `- Include rich gradients, atmosphere, crisp composition, and subtle SMIL motion.\n` +
+          `- Zero <script>, zero <foreignObject>, zero external URLs.`,
+        config: {
+          systemInstruction:
+            'You are an expert visual illustrator inside NeXuS (built by Hacker x). Output only clean self-contained SVG artwork.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+      const imageDataUrl = sanitizeSvgToDataUrl(response.text || '', width, height);
+      if (!imageDataUrl) {
+        return res.status(500).json({ error: 'Could not generate fallback image. Please try another prompt.' });
+      }
+      return res.json({
+        ok: true,
+        imageDataUrl,
+        mimeType: 'image/svg+xml',
+        provider: 'builtin-fallback',
+        model: 'nexus-free-animator',
+        note: reasonNote,
+      });
+    };
+
+    const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || '';
+    const apiToken = process.env.CLOUDFLARE_API_TOKEN?.trim() || '';
+
+    if (!accountId || !apiToken) {
+      return await runBuiltinFallback(
+        'Cloudflare credentials are not set on the server yet; created with NeXuS built-in engine.'
+      );
+    }
+
+    const cfEndpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${chosenModel}`;
+    const cfBody: Record<string, any> =
+      chosenModel === '@cf/black-forest-labs/flux-1-schnell'
+        ? { prompt: cleanPrompt, num_steps: 4 }
+        : { prompt: cleanPrompt, width, height, num_steps: chosenModel.includes('lightning') ? 4 : 18 };
+
+    const cfRes = await fetch(cfEndpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(cfBody),
+    });
+
+    if (!cfRes.ok) {
+      return await runBuiltinFallback(
+        `Cloudflare returned HTTP ${cfRes.status}; created with NeXuS built-in fallback.`
+      );
+    }
+
+    const contentType = String(cfRes.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const json: any = await cfRes.json().catch(() => null);
+      const b64 = json?.result?.image;
+      if (typeof b64 === 'string' && b64.length > 0) {
+        return res.json({
+          ok: true,
+          imageDataUrl: `data:image/jpeg;base64,${b64}`,
+          mimeType: 'image/jpeg',
+          provider: 'cloudflare',
+          model: chosenModel,
+        });
+      }
+      return await runBuiltinFallback('Cloudflare returned an empty image payload; used NeXuS built-in fallback.');
+    }
+
+    const arrayBuf = await cfRes.arrayBuffer();
+    if (!arrayBuf || arrayBuf.byteLength === 0) {
+      return await runBuiltinFallback('Cloudflare returned empty image bytes; used NeXuS built-in fallback.');
+    }
+    const safeMime = contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/png';
+    const b64 = Buffer.from(arrayBuf).toString('base64');
+    return res.json({
+      ok: true,
+      imageDataUrl: `data:${safeMime};base64,${b64}`,
+      mimeType: safeMime,
+      provider: 'cloudflare',
+      model: chosenModel,
+    });
+  } catch (error: any) {
+    logApiWarning('cloudflare/generate-image', error);
+    res.status(500).json({ error: formatFriendlyGeminiError(error, 'Failed to generate image.') });
+  }
+});
+
 // 9b. Free AI Image Editor / Remix (gemini-4-hydrogen -> Edited Animated SVG Artwork)
 app.post("/api/free/edit-image", async (req, res) => {
   try {
@@ -2815,6 +3369,138 @@ app.post("/api/agentic/assist", async (req, res) => {
       return res.status(429).json({ error: formatFriendlyGeminiError(error, "Rate limit reached briefly.") });
     }
     res.status(500).json({ error: formatFriendlyGeminiError(error, "Agentic coding assistant encountered an error.") });
+  }
+});
+
+// 11a. NeXuS Build Studio Multi-File App Generator
+app.post("/api/build-studio/generate", async (req, res) => {
+  try {
+    const {
+      prompt,
+      files,
+      systemRules,
+      depthMode,
+      temperature,
+    } = req.body || {};
+
+    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
+      return res.status(400).json({ error: "Describe what you want to build first." });
+    }
+
+    const customApiKey = typeof req.headers["x-agent-api-key"] === "string"
+      ? req.headers["x-agent-api-key"].trim()
+      : "";
+
+    const aiClient = customApiKey
+      ? new GoogleGenAI({
+          apiKey: customApiKey,
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+        })
+      : getGenAI();
+
+    const safeFiles = Array.isArray(files)
+      ? files
+          .slice(0, 10)
+          .map((f: any) => ({
+            name: String(f?.name || "index.html").slice(0, 64),
+            content: String(f?.content || "").slice(0, 14000),
+          }))
+      : [];
+
+    const existingSummary = safeFiles.length
+      ? safeFiles.map((f) => `--- FILE: ${f.name} ---\n${f.content}`).join("\n\n")
+      : "(Empty starter workspace)";
+
+    const thinkingLevel =
+      depthMode === "deep"
+        ? ThinkingLevel.HIGH
+        : depthMode === "balanced"
+          ? ThinkingLevel.MEDIUM
+          : ThinkingLevel.LOW;
+
+    const clampedTemp =
+      typeof temperature === "number" && Number.isFinite(temperature)
+        ? Math.max(0.0, Math.min(1.5, temperature))
+        : 0.4;
+
+    const response = await generateContentWithFallback(aiClient, {
+      model: "gemini-4-hydrogen",
+      contents:
+        `Build Request:\n${prompt.trim().slice(0, 4000)}\n\n` +
+        `Current Project Files:\n${existingSummary}\n\n` +
+        `Requirements:\n` +
+        `- Return a complete, immediately runnable multi-file web app (ALWAYS include index.html, styles.css, and app.js; index.html must link styles.css and app.js cleanly or work bundled).\n` +
+        `- Make the UI modern, responsive (phone, tablet, and desktop), accessible, and interactive with real working state.\n` +
+        `- Never use alert(), confirm(), or external broken image URLs.\n` +
+        `- Never mention any external AI company or model name inside the generated app.`,
+      config: {
+        temperature: clampedTemp,
+        thinkingConfig: { thinkingLevel },
+        systemInstruction:
+          DEFAULT_NEXUS_SYSTEM_INSTRUCTION +
+          "\nYou are NeXuS Build Studio — an expert full-stack frontend app builder. Return ONLY valid JSON matching the schema." +
+          (typeof systemRules === "string" && systemRules.trim()
+            ? `\nBuilder Custom Rules:\n${systemRules.trim().slice(0, 1500)}`
+            : ""),
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING, description: "Concise summary of what was built or updated." },
+            files: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING, description: "Filename e.g. index.html, styles.css, app.js" },
+                  language: { type: Type.STRING, description: "html, css, js, ts, json, md" },
+                  content: { type: Type.STRING, description: "Complete file source code." },
+                },
+                required: ["name", "language", "content"],
+              },
+            },
+            suggestions: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: "3 quick next-step ideas to refine the app.",
+            },
+          },
+          required: ["summary", "files", "suggestions"],
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text || "{}").trim());
+    const outFiles = Array.isArray(parsed.files)
+      ? parsed.files
+          .filter((f: any) => f && typeof f.name === "string" && typeof f.content === "string")
+          .slice(0, 12)
+          .map((f: any) => ({
+            name: String(f.name).replace(/^\/+/, "").slice(0, 64),
+            language: String(f.language || "html").slice(0, 16),
+            content: String(f.content),
+          }))
+      : [];
+
+    if (outFiles.length === 0) {
+      return res.status(502).json({ error: "Builder returned no files. Try describing the app more specifically." });
+    }
+
+    res.json({
+      ok: true,
+      summary: String(parsed.summary || "App built successfully."),
+      files: outFiles,
+      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 4) : [],
+    });
+  } catch (error: any) {
+    logApiWarning("build-studio/generate", error);
+    if (isAuthKeyError(error)) {
+      return res.status(401).json({ error: "The provided API key was rejected." });
+    }
+    if (isQuotaOrRateLimitError(error)) {
+      return res.status(429).json({ error: formatFriendlyGeminiError(error, "Rate limit reached briefly.") });
+    }
+    res.status(500).json({ error: formatFriendlyGeminiError(error, "Build Studio could not generate files right now.") });
   }
 });
 
@@ -3863,7 +4549,7 @@ async function startServer() {
       }
 
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.json(manifest);
     } catch {
       res.status(404).json({ error: 'manifest.json not found' });
@@ -3876,13 +4562,18 @@ async function startServer() {
     if (process.env.NODE_ENV === 'production' && fs.existsSync(distSw)) {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Service-Worker-Allowed', '/');
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       return res.sendFile(distSw);
     }
     const devSwCode = `
-const CACHE_NAME = 'nexus-pwa-v2';
-self.addEventListener('install', (event) => {
+const CACHE_NAME = 'nexus-pwa-v3';
+self.addEventListener('install', () => {
   self.skipWaiting();
+});
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 self.addEventListener('activate', (event) => {
   event.waitUntil(
@@ -3903,7 +4594,7 @@ self.addEventListener('fetch', (event) => {
 `;
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Service-Worker-Allowed', '/');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     return res.send(devSwCode);
   });
 
@@ -3940,12 +4631,12 @@ self.addEventListener('fetch', (event) => {
       maxAge: '1h',
       setHeaders: (res, filePath) => {
         if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.json')) {
-          res.setHeader('Cache-Control', 'no-cache');
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         }
       },
     }));
     app.get('*all', (req, res) => {
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

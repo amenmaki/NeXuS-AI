@@ -24,7 +24,10 @@ import {
   Gamepad2,
   MoreHorizontal,
   X,
-  Bot
+  Bot,
+  Hammer,
+  Command,
+  Music
 } from 'lucide-react';
 import { INITIAL_USER } from './mockData';
 import { UserAccount } from './types';
@@ -37,6 +40,12 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { NexusHelperOverlay, StudioSubTabId, WorkspaceTabId } from './components/NexusHelperOverlay';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  MINERAL_THEMES,
+  MineralThemeId,
+  applyMineralTheme,
+  getStoredMineralTheme,
+} from './utils/mineralThemes';
 import {
   AgeProfile,
   FirstTimeAgeGateModal,
@@ -58,6 +67,13 @@ const NexusIntelligenceHub = lazy(() => import('./components/NexusIntelligenceHu
 const JarvisHandHud = lazy(() => import('./components/JarvisHandHud').then(m => ({ default: m.JarvisHandHud })));
 const AsiInterestChat = lazy(() => import('./components/AsiInterestChat').then(m => ({ default: m.AsiInterestChat })));
 const NexusGamesArcade = lazy(() => import('./components/NexusGamesArcade').then(m => ({ default: m.NexusGamesArcade })));
+const BuildStudioTab = lazy(() => import('./components/BuildStudioTab').then(m => ({ default: m.BuildStudioTab })));
+const NexusCommandPalette = lazy(() => import('./components/NexusCommandPalette').then(m => ({ default: m.NexusCommandPalette })));
+const SmartMemoryPanel = lazy(() => import('./components/SmartMemoryPanel').then(m => ({ default: m.SmartMemoryPanel })));
+const FluxGalleryDrawer = lazy(() => import('./components/FluxGalleryDrawer').then(m => ({ default: m.FluxGalleryDrawer })));
+const MineralFaceHud = lazy(() => import('./components/MineralFaceHud').then(m => ({ default: m.MineralFaceHud })));
+const SunoMusicTab = lazy(() => import('./components/SunoMusicTab').then(m => ({ default: m.SunoMusicTab })));
+const NexusBotsTab = lazy(() => import('./components/NexusBotsTab').then(m => ({ default: m.NexusBotsTab })));
 
 const TabLoadingFallback = () => (
   <div className="flex items-center justify-center min-h-[40vh] text-xs font-semibold text-slate-400">
@@ -70,7 +86,7 @@ const TabLoadingFallback = () => (
 
 export default function App() {
   // Navigation: NeXuS Omni Lab, NeXuS Live Voice, Video & Story Studio, Maps/Research/Search, ASI Interest Chat, Games Arcade, APK/Web Dev Portal, Security & Auth
-  const [activeTab, setActiveTab] = useState<'ailab' | 'live' | 'studio' | 'explore' | 'asi' | 'games' | 'dev' | 'security'>('ailab');
+  const [activeTab, setActiveTab] = useState<'ailab' | 'live' | 'studio' | 'music' | 'bots' | 'build' | 'explore' | 'asi' | 'games' | 'dev' | 'security'>('ailab');
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() => {
     try {
       return localStorage.getItem('nexus_theme_mode') === 'light' ? 'light' : 'dark';
@@ -101,6 +117,72 @@ export default function App() {
   const [jarvisMovedCount, setJarvisMovedCount] = useState<number>(0);
   const [mobileMoreOpen, setMobileMoreOpen] = useState<boolean>(false);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(false);
+  const [isUpdatingApp, setIsUpdatingApp] = useState<boolean>(false);
+  const [showAgeVerifyReopen, setShowAgeVerifyReopen] = useState<boolean>(false);
+  const [showCommandPalette, setShowCommandPalette] = useState<boolean>(false);
+  const [showMemoryPanel, setShowMemoryPanel] = useState<boolean>(false);
+  const [showGalleryDrawer, setShowGalleryDrawer] = useState<boolean>(false);
+  const [showMineralFaceHud, setShowMineralFaceHud] = useState<boolean>(false);
+  const [mineralTheme, setMineralTheme] = useState<MineralThemeId>(() => getStoredMineralTheme());
+  const [localOnlyPrivacy, setLocalOnlyPrivacy] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('nexus_local_only_privacy') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [showPrivacyVaultModal, setShowPrivacyVaultModal] = useState<boolean>(false);
+  const [confirmWipeStep, setConfirmWipeStep] = useState<boolean>(false);
+
+  const handleSelectMineralTheme = useCallback((id: MineralThemeId) => {
+    const def = applyMineralTheme(id);
+    setMineralTheme(def.id);
+    setThemeMode(def.mode);
+  }, []);
+
+  const handleToggleLocalOnlyPrivacy = useCallback((enabled: boolean) => {
+    setLocalOnlyPrivacy(enabled);
+    try {
+      localStorage.setItem('nexus_local_only_privacy', enabled ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    window.dispatchEvent(new CustomEvent('nexus-privacy-vault-changed', { detail: enabled }));
+  }, []);
+
+  const handleWipeLocalData = useCallback(() => {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('nexus_')) keysToRemove.push(k);
+      }
+      keysToRemove.forEach(k => localStorage.removeItem(k));
+    } catch {
+      // ignore storage errors
+    }
+    setConfirmWipeStep(false);
+    setShowPrivacyVaultModal(false);
+    window.dispatchEvent(new CustomEvent('nexus-clear-active-chat'));
+    window.location.reload();
+  }, []);
+
+  // Apply saved mineral theme tokens on mount and change
+  useEffect(() => {
+    applyMineralTheme(mineralTheme);
+  }, [mineralTheme]);
+
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowCommandPalette(prev => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
 
   useEffect(() => {
     const onMovedCount = (ev: Event) => {
@@ -108,11 +190,26 @@ export default function App() {
       setJarvisMovedCount(Number.isFinite(count) ? count : 0);
     };
     const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    const onUpdating = () => setIsUpdatingApp(true);
+    const onOpenAgeVerify = () => setShowAgeVerifyReopen(true);
+    const onOpenPrivacyVault = () => {
+      setConfirmWipeStep(false);
+      setShowPrivacyVaultModal(true);
+    };
+    const onOpenCommandPalette = () => setShowCommandPalette(true);
     window.addEventListener('nexus-jarvis-moved-count', onMovedCount);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    window.addEventListener('nexus-updating', onUpdating);
+    window.addEventListener('nexus-open-age-verify', onOpenAgeVerify);
+    window.addEventListener('nexus-open-privacy-vault', onOpenPrivacyVault);
+    window.addEventListener('nexus-open-command-palette', onOpenCommandPalette);
     return () => {
       window.removeEventListener('nexus-jarvis-moved-count', onMovedCount);
       window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+      window.removeEventListener('nexus-updating', onUpdating);
+      window.removeEventListener('nexus-open-age-verify', onOpenAgeVerify);
+      window.removeEventListener('nexus-open-privacy-vault', onOpenPrivacyVault);
+      window.removeEventListener('nexus-open-command-palette', onOpenCommandPalette);
     };
   }, []);
 
@@ -177,7 +274,7 @@ export default function App() {
         }
       }
 
-      if (firebaseUser && firebaseUser.emailVerified && isCloudConnected && uid) {
+      if (firebaseUser && firebaseUser.emailVerified && isCloudConnected && !localOnlyPrivacy && uid) {
         const profilePath = `users/${uid}/profile/settings`;
         try {
           const snap = await getDoc(doc(db, 'users', uid, 'profile', 'settings'));
@@ -218,12 +315,12 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, uid, isCloudConnected, ageStorageKey]);
+  }, [authReady, firebaseUser, uid, isCloudConnected, localOnlyPrivacy, ageStorageKey]);
 
   const persistAgeProfileToCloud = useCallback(
     async (profile: AgeProfile) => {
       localStorage.setItem(ageStorageKey, JSON.stringify(profile));
-      if (!firebaseUser || !firebaseUser.emailVerified || !isCloudConnected || !uid) return;
+      if (!firebaseUser || !firebaseUser.emailVerified || !isCloudConnected || localOnlyPrivacy || !uid) return;
       const profileRef = doc(db, 'users', uid, 'profile', 'settings');
       const profilePath = `users/${uid}/profile/settings`;
       try {
@@ -250,7 +347,7 @@ export default function App() {
         handleFirestoreError(err, OperationType.WRITE, profilePath);
       }
     },
-    [ageStorageKey, firebaseUser, isCloudConnected, uid]
+    [ageStorageKey, firebaseUser, isCloudConnected, localOnlyPrivacy, uid]
   );
 
   const handleUpdateAgeProfile = useCallback(
@@ -325,6 +422,7 @@ export default function App() {
 
   const isSignedIn = Boolean(firebaseUser);
   const isVerified = Boolean(firebaseUser?.emailVerified);
+  const effectiveCloudConnected = isCloudConnected && !localOnlyPrivacy;
   const remainingSeconds = getRemainingSeconds(ageProfile);
   const inBedtimeLock = isInBedtimeWindow(ageProfile);
   const isYouthTimeLocked = Boolean(
@@ -362,10 +460,14 @@ export default function App() {
           </Suspense>
         )}
 
-        {/* First-Time Age Confirmation Gate */}
+        {/* First-Time / Reopenable Age Verification Gate */}
         <FirstTimeAgeGateModal
-          isOpen={showFirstTimeAgeGate}
-          onComplete={handleUpdateAgeProfile}
+          isOpen={showFirstTimeAgeGate || showAgeVerifyReopen}
+          onComplete={(next) => {
+            handleUpdateAgeProfile(next);
+            setShowAgeVerifyReopen(false);
+          }}
+          onClose={showFirstTimeAgeGate ? undefined : () => setShowAgeVerifyReopen(false)}
         />
 
         {/* Parent Control & Time Guard Modal */}
@@ -376,6 +478,14 @@ export default function App() {
             profile={ageProfile}
             onUpdateProfile={handleUpdateAgeProfile}
           />
+        )}
+
+        {/* Automatic Self-Update Notification Toast */}
+        {isUpdatingApp && (
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[100] px-4 py-2 rounded-full bg-indigo-600 text-white text-xs font-extrabold shadow-2xl border border-cyan-300/60 flex items-center gap-2 whitespace-nowrap">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-200" />
+            <span>Updating NeXuS to the latest version...</span>
+          </div>
         )}
 
         {/* Top Global Navigation Bar: Cloud Active Sync & User Profile */}
@@ -494,6 +604,36 @@ export default function App() {
             >
               <Hand className={`w-4 h-4 md:w-3.5 md:h-3.5 ${jarvisHudOpen ? 'text-cyan-200' : 'text-cyan-600 dark:text-cyan-400'}`} />
               <span className="hidden md:inline">NeXuLa Hand</span>
+            </button>
+
+            {/* Global Command Palette (Ctrl+K) Trigger (visible on phones too) */}
+            <button
+              type="button"
+              id="open-command-palette-btn"
+              onClick={() => setShowCommandPalette(true)}
+              title="Open Command Palette (Ctrl+K / Cmd+K)"
+              className="flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 px-2.5 py-1.5 rounded-xl md:rounded-lg bg-slate-100 dark:bg-slate-800/70 hover:bg-slate-200 dark:hover:bg-slate-800 border border-amber-400/35 text-slate-800 dark:text-amber-200 text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Command className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
+              <span className="hidden xl:inline font-mono text-[11px]">Ctrl+K</span>
+            </button>
+
+            {/* Subtle NeXuS Shield & Privacy Vault Indicator */}
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmWipeStep(false);
+                setShowPrivacyVaultModal(true);
+              }}
+              title={localOnlyPrivacy ? 'Local-Only Privacy Vault Active' : 'Protected by NeXuS Shield'}
+              className={`hidden lg:flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                localOnlyPrivacy
+                  ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-100 dark:bg-slate-800/60 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-emerald-400/40'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+              <span className="hidden 2xl:inline">{localOnlyPrivacy ? 'Local Vault' : 'Shield'}</span>
             </button>
 
             {/* Get NeXuS API Button (desktop header; mobile in More sheet) */}
@@ -621,7 +761,46 @@ export default function App() {
             }`}
           >
             <Clapperboard className="w-4 h-4 text-purple-500 dark:text-purple-300" />
-            <span>Video, Voice &amp; Music Studio</span>
+            <span>Video &amp; Story Studio</span>
+          </button>
+
+          <button
+            id="tab-music"
+            onClick={() => setActiveTab('music')}
+            className={`flex items-center gap-2 px-4 sm:px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'music'
+                ? 'bg-gradient-to-r from-violet-600 to-amber-500 text-white shadow-lg shadow-violet-600/25'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800/40 border border-transparent'
+            }`}
+          >
+            <Music className="w-4 h-4 text-violet-500 dark:text-amber-300" />
+            <span>Music</span>
+          </button>
+
+          <button
+            id="tab-bots"
+            onClick={() => setActiveTab('bots')}
+            className={`flex items-center gap-2 px-4 sm:px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'bots'
+                ? 'bg-gradient-to-r from-amber-500 to-blue-600 text-white shadow-lg shadow-amber-500/25'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800/40 border border-transparent'
+            }`}
+          >
+            <Bot className="w-4 h-4 text-amber-500 dark:text-amber-300" />
+            <span>My Bots</span>
+          </button>
+
+          <button
+            id="tab-build"
+            onClick={() => setActiveTab('build')}
+            className={`flex items-center gap-2 px-4 sm:px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'build'
+                ? 'bg-gradient-to-r from-cyan-500 to-indigo-600 text-white shadow-lg shadow-cyan-500/25'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800/40 border border-transparent'
+            }`}
+          >
+            <Hammer className="w-4 h-4 text-cyan-500 dark:text-cyan-300" />
+            <span>Build</span>
           </button>
 
           <button
@@ -717,7 +896,7 @@ export default function App() {
               <AILab
                 firebaseUser={firebaseUser}
                 authReady={authReady}
-                isCloudConnected={isCloudConnected}
+                isCloudConnected={effectiveCloudConnected}
                 syncTriggerCount={syncTriggerCount}
                 onSyncComplete={handleSyncComplete}
                 onOpenSecurity={() => setActiveTab('security')}
@@ -730,6 +909,8 @@ export default function App() {
                 onChangeThemeMode={setThemeMode}
                 jarvisHudOpen={jarvisHudOpen}
                 onToggleJarvisHud={() => setJarvisHudOpen(prev => !prev)}
+                onOpenBots={() => setActiveTab('bots')}
+                onOpenMusic={() => setActiveTab('music')}
               />
             </div>
           )}
@@ -756,6 +937,42 @@ export default function App() {
                   ageProfile={ageProfile}
                   isTimeLocked={isYouthTimeLocked}
                   onOpenParentalControls={() => setShowParentalModal(true)}
+                />
+              </Suspense>
+            </div>
+          )}
+
+          {/* ======================= TAB 3m: SUNO MUSIC STUDIO ======================= */}
+          {activeTab === 'music' && (
+            <div id="view-music" className="space-y-6">
+              <Suspense fallback={<TabLoadingFallback />}>
+                <SunoMusicTab />
+              </Suspense>
+            </div>
+          )}
+
+          {/* ======================= TAB 3n: NEXUS CUSTOM BOTS ======================= */}
+          {activeTab === 'bots' && (
+            <div id="view-bots" className="space-y-6">
+              <Suspense fallback={<TabLoadingFallback />}>
+                <NexusBotsTab onStartBotChat={() => setActiveTab('ailab')} />
+              </Suspense>
+            </div>
+          )}
+
+          {/* ======================= TAB 3a: NEXUS BUILD STUDIO ======================= */}
+          {activeTab === 'build' && (
+            <div id="view-build" className="space-y-6">
+              <Suspense fallback={<TabLoadingFallback />}>
+                <BuildStudioTab
+                  onOpenTestScreen={() => {
+                    try {
+                      sessionStorage.setItem('nexus_dev_initial_tab', 'test');
+                    } catch {
+                      // ignore
+                    }
+                    setActiveTab('dev');
+                  }}
                 />
               </Suspense>
             </div>
@@ -809,7 +1026,7 @@ export default function App() {
                 <SecurityAuth
                   user={user}
                   setUser={setUser}
-                  isCloudConnected={isCloudConnected}
+                  isCloudConnected={effectiveCloudConnected}
                   onTriggerSync={triggerManualSync}
                   ageProfile={ageProfile}
                   onSaveAgeProfile={handleUpdateAgeProfile}
@@ -844,6 +1061,9 @@ export default function App() {
 
               <div className="grid grid-cols-2 gap-2.5">
                 {[
+                  { id: 'music' as const, label: 'Music Studio', icon: <Music className="w-5 h-5 text-violet-400" />, active: activeTab === 'music' },
+                  { id: 'bots' as const, label: 'My Bots', icon: <Bot className="w-5 h-5 text-amber-400" />, active: activeTab === 'bots' },
+                  { id: 'build' as const, label: 'Build Studio', icon: <Hammer className="w-5 h-5 text-cyan-400" />, active: activeTab === 'build' },
                   { id: 'asi' as const, label: 'ASI Interest Chat', icon: <BrainCircuit className="w-5 h-5 text-fuchsia-400" />, active: activeTab === 'asi' },
                   { id: 'explore' as const, label: 'Maps & Research', icon: <Compass className="w-5 h-5 text-teal-400" />, active: activeTab === 'explore' },
                   { id: 'dev' as const, label: 'APK & Dev Portal', icon: <Terminal className="w-5 h-5 text-emerald-400" />, active: activeTab === 'dev' },
@@ -935,17 +1155,54 @@ export default function App() {
                   <span>Diagnostics</span>
                 </button>
               </div>
+              {/* Adaptive Mineral Theme Selector */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Mineral Theme
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {MINERAL_THEMES.map(t => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => handleSelectMineralTheme(t.id)}
+                      className={`min-h-[42px] px-2.5 rounded-xl border text-xs font-bold flex items-center gap-2 cursor-pointer ${
+                        mineralTheme === t.id
+                          ? 'border-amber-400 bg-amber-500/10 text-slate-900 dark:text-white'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <span className={`w-3.5 h-3.5 rounded-full bg-gradient-to-tr ${t.swatchClass} shrink-0 border border-white/40`} />
+                      <span className="truncate">{t.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setConfirmWipeStep(false);
+                  setShowPrivacyVaultModal(true);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{localOnlyPrivacy ? 'Local-Only Privacy Vault (ON)' : 'Protected by NeXuS Shield'}</span>
+              </button>
+
               <button
                 type="button"
                 onClick={toggleCloudConnection}
                 className={`w-full min-h-[44px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 cursor-pointer ${
-                  isCloudConnected
+                  effectiveCloudConnected
                     ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
                     : 'bg-amber-500/10 border-amber-500/35 text-amber-700 dark:text-amber-300'
                 }`}
               >
-                {isCloudConnected ? <Cloud className="w-4 h-4" /> : <CloudOff className="w-4 h-4" />}
-                <span>{isCloudConnected ? 'Cloud Sync Active (Tap for Offline)' : 'Offline Cache (Tap to Connect Cloud)'}</span>
+                {effectiveCloudConnected ? <Cloud className="w-4 h-4" /> : <CloudOff className="w-4 h-4" />}
+                <span>{effectiveCloudConnected ? 'Cloud Sync Active (Tap for Offline)' : localOnlyPrivacy ? 'Local-Only Mode Active' : 'Offline Cache (Tap to Connect Cloud)'}</span>
               </button>
               {ageProfile && (
                 <button
@@ -1004,7 +1261,7 @@ export default function App() {
             type="button"
             onClick={() => setMobileMoreOpen(prev => !prev)}
             className={`min-h-[50px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold transition-colors cursor-pointer active:scale-95 ${
-              mobileMoreOpen || ['asi', 'explore', 'dev', 'security'].includes(activeTab)
+              mobileMoreOpen || ['music', 'bots', 'build', 'asi', 'explore', 'dev', 'security'].includes(activeTab)
                 ? 'bg-indigo-600/15 dark:bg-indigo-500/20 text-indigo-600 dark:text-cyan-300'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
@@ -1059,6 +1316,224 @@ export default function App() {
               onOpenHelper={() => window.dispatchEvent(new CustomEvent('nexus-open-helper'))}
               onToggleTheme={() => setThemeMode(m => (m === 'dark' ? 'light' : 'dark'))}
               onResetChats={() => window.dispatchEvent(new CustomEvent('nexus-jarvis-reset-chats'))}
+            />
+          </Suspense>
+        )}
+
+        {/* Global Ctrl+K Command Palette */}
+        {showCommandPalette && (
+          <Suspense fallback={null}>
+            <NexusCommandPalette
+              isOpen={showCommandPalette}
+              onClose={() => setShowCommandPalette(false)}
+              themeMode={themeMode}
+              mineralTheme={mineralTheme}
+              onSelectMineralTheme={handleSelectMineralTheme}
+              onNavigateTab={tab => setActiveTab(tab)}
+              onToggleTheme={() => setThemeMode(m => (m === 'dark' ? 'light' : 'dark'))}
+              onToggleJarvis={() => setJarvisHudOpen(prev => !prev)}
+              onOpenMemory={() => setShowMemoryPanel(true)}
+              onOpenGallery={() => setShowGalleryDrawer(true)}
+              onOpenMineralFace={() => setShowMineralFaceHud(prev => !prev)}
+              onOpenApi={() => setShowApiModal(true)}
+              onOpenDebug={() => setShowDebugPanel(true)}
+              onReplayIntro={() => setShowBootIntro(true)}
+              onClearChat={() => {
+                setActiveTab('ailab');
+                window.dispatchEvent(new CustomEvent('nexus-clear-active-chat'));
+              }}
+              onToggleVoice={() => {
+                setActiveTab('ailab');
+                window.dispatchEvent(new CustomEvent('nexus-toggle-voice-modal'));
+              }}
+              onExportNotes={() => {
+                setActiveTab('ailab');
+                window.dispatchEvent(new CustomEvent('nexus-export-active-chat'));
+              }}
+              onStartImageGen={() => {
+                setActiveTab('ailab');
+                window.dispatchEvent(new CustomEvent('nexus-open-image-mode'));
+              }}
+              onOpenPrivacyVault={() => {
+                setConfirmWipeStep(false);
+                setShowPrivacyVaultModal(true);
+              }}
+              onRunPrompt={prompt => {
+                setActiveTab('ailab');
+                (window as any).__nexusPendingChatPrompt = prompt;
+                window.dispatchEvent(new CustomEvent('nexus-run-prompt', { detail: prompt }));
+              }}
+              onSetThinkingLevel={level => {
+                setActiveTab('ailab');
+                (window as any).__nexusPendingThinkingLevel = level;
+                window.dispatchEvent(new CustomEvent('nexus-set-thinking-level', { detail: level }));
+              }}
+            />
+          </Suspense>
+        )}
+
+        {/* Transparent NeXuS Shield & Local-Only Privacy Vault Modal */}
+        {showPrivacyVaultModal && (
+          <div
+            className="fixed inset-0 z-[72] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setShowPrivacyVaultModal(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="NeXuS Shield and Local-Only Privacy Vault"
+              onClick={e => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0b1121] border border-emerald-500/35 shadow-2xl p-5 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center">
+                    <ShieldCheck className="w-5 h-5 text-emerald-500" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Protected by NeXuS Shield
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Turnstile-ready proxy protection &amp; rate guard active
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacyVaultModal(false)}
+                  aria-label="Close Privacy Vault"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Adaptive Mineral Themes Quick Switcher */}
+              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                  Adaptive Mineral Theme
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {MINERAL_THEMES.map(t => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => handleSelectMineralTheme(t.id)}
+                      className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors ${
+                        mineralTheme === t.id
+                          ? 'border-amber-400 bg-amber-500/10 text-slate-900 dark:text-white'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <span className={`w-3.5 h-3.5 rounded-full bg-gradient-to-tr ${t.swatchClass} shrink-0 border border-white/40`} />
+                      <span className="truncate">{t.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Local-Only Privacy Vault Toggle */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-emerald-500" />
+                      Local-Only Privacy Vault
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Keep all chats, memories, and preferences strictly in this browser&apos;s localStorage.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLocalOnlyPrivacy(!localOnlyPrivacy)}
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 transition-colors ${
+                      localOnlyPrivacy
+                        ? 'bg-emerald-600 border-emerald-400 text-white'
+                        : 'bg-slate-200 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {localOnlyPrivacy ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Inline 2-step Wipe Everything Confirmation */}
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                {!confirmWipeStep ? (
+                  <>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Clear all local NeXuS storage?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmWipeStep(true)}
+                      className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-600 dark:text-rose-300 text-xs font-bold cursor-pointer"
+                    >
+                      Wipe Everything
+                    </button>
+                  </>
+                ) : (
+                  <div className="w-full flex items-center justify-between gap-2 p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40">
+                    <span className="text-[11px] font-bold text-rose-700 dark:text-rose-200">
+                      Erase all local chats &amp; prefs?
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmWipeStep(false)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleWipeLocalData}
+                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white cursor-pointer"
+                      >
+                        Confirm Wipe
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Encrypted Smart Memory Vault Drawer (AES-GCM 256-bit) */}
+        {showMemoryPanel && (
+          <Suspense fallback={null}>
+            <SmartMemoryPanel
+              isOpen={showMemoryPanel}
+              onClose={() => setShowMemoryPanel(false)}
+              uid={uid}
+            />
+          </Suspense>
+        )}
+
+        {/* FLUX.1 Style Presets & History Gallery Drawer */}
+        {showGalleryDrawer && (
+          <Suspense fallback={null}>
+            <FluxGalleryDrawer
+              isOpen={showGalleryDrawer}
+              onClose={() => setShowGalleryDrawer(false)}
+              onSendPresetPrompt={enhancedPrompt => {
+                setActiveTab('ailab');
+                (window as any).__nexusPendingFluxPrompt = enhancedPrompt;
+                window.dispatchEvent(new CustomEvent('nexus-flux-preset-prompt', { detail: enhancedPrompt }));
+              }}
+            />
+          </Suspense>
+        )}
+
+        {/* Sculpted Marble, Lapis Lazuli & Gold Mineral Face Emotion & Live Waveform HUD */}
+        {showMineralFaceHud && (
+          <Suspense fallback={null}>
+            <MineralFaceHud
+              isOpen={showMineralFaceHud}
+              onClose={() => setShowMineralFaceHud(false)}
             />
           </Suspense>
         )}

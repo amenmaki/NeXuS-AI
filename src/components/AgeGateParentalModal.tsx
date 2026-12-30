@@ -81,9 +81,10 @@ export function formatCountdown(totalSeconds: number): string {
 interface FirstTimeAgeGateProps {
   isOpen: boolean;
   onComplete: (profile: AgeProfile) => void;
+  onClose?: () => void;
 }
 
-export const FirstTimeAgeGateModal: React.FC<FirstTimeAgeGateProps> = ({ isOpen, onComplete }) => {
+export const FirstTimeAgeGateModal: React.FC<FirstTimeAgeGateProps> = ({ isOpen, onComplete, onClose }) => {
   const [selectedGroup, setSelectedGroup] = useState<'adult' | 'under18' | null>(null);
   const [birthYear, setBirthYear] = useState('');
   const [dailyLimit, setDailyLimit] = useState(30);
@@ -143,16 +144,32 @@ export const FirstTimeAgeGateModal: React.FC<FirstTimeAgeGateProps> = ({ isOpen,
   return (
     <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
       <div className="w-full max-w-lg bg-[#0d1426] border border-indigo-500/40 rounded-2xl shadow-2xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-800 bg-[#0a1020] flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-300">
-            <UserCheck className="w-5 h-5" />
+        <div className="px-6 py-4 border-b border-slate-800 bg-[#0a1020] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-300 shrink-0">
+              <UserCheck className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-bold text-white">
+                {onClose ? 'Age Verification & Safe Mode' : 'First-Time Age Confirmation'}
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                {onClose
+                  ? 'Verify 18+ unlimited access or enable Under-18 parent controls'
+                  : 'Required once to set up unlimited access (18+) or Youth Time & Parent Controls'}
+              </p>
+            </div>
           </div>
-          <div>
-            <h3 className="text-sm sm:text-base font-bold text-white">First-Time Age Confirmation</h3>
-            <p className="text-[11px] text-slate-400">
-              Required once to set up unlimited access (18+) or Youth Time & Parent Controls
-            </p>
-          </div>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close age verification"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleConfirm} className="p-6 space-y-5">

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   Shield, ShieldCheck, ShieldAlert, Key, Mail, Lock, LogOut, CheckCircle2,
-  AlertCircle, RefreshCw, Send, Shield as _Shield, Database, Smartphone, HardDrive, Eye, EyeOff, Calendar
+  AlertCircle, RefreshCw, Send, Shield as _Shield, Database, Smartphone, HardDrive, Eye, EyeOff, Calendar, Globe
 } from 'lucide-react';
 import {
   signInWithPopup,
@@ -54,6 +54,44 @@ export const SecurityAuth: React.FC<SecurityAuthProps> = ({
   const [otpInput, setOtpInput] = useState('');
   const [otpMessage, setOtpMessage] = useState('');
   const [showOtpModal, setShowOtpModal] = useState(false);
+
+  // Live Server Security & Cloudflare Shield Status (non-secret booleans only)
+  const [shieldStatus, setShieldStatus] = useState<{
+    securityHeaders: boolean;
+    frameProtection: boolean;
+    rateLimiter: boolean;
+    rateLimitGeneralPerMin: number;
+    rateLimitAiPerMin: number;
+    cloudflareConfigured: boolean;
+    turnstileConfigured: boolean;
+    cfProxyDetected: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/security/status')
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (active && data?.ok) {
+          setShieldStatus({
+            securityHeaders: Boolean(data.securityHeaders),
+            frameProtection: Boolean(data.frameProtection),
+            rateLimiter: Boolean(data.rateLimiter),
+            rateLimitGeneralPerMin: Number(data.rateLimitGeneralPerMin || 150),
+            rateLimitAiPerMin: Number(data.rateLimitAiPerMin || 35),
+            cloudflareConfigured: Boolean(data.cloudflareConfigured),
+            turnstileConfigured: Boolean(data.turnstileConfigured),
+            cfProxyDetected: Boolean(data.cfProxyDetected),
+          });
+        }
+      })
+      .catch(() => {
+        // leave null on offline
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const currentYear = new Date().getFullYear();
   const parsedBirthYear = Number(birthYearInput);
@@ -628,6 +666,57 @@ export const SecurityAuth: React.FC<SecurityAuthProps> = ({
                 <span className="font-mono text-slate-400 text-[10px]">{user.authToken.slice(0, 14)}...</span>
               </div>
             </div>
+          </div>
+
+          {/* Security & Cloudflare Shield Live Status Card */}
+          <div className="p-5 rounded-2xl bg-[#0f1629] border border-slate-800 shadow-xl space-y-3">
+            <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
+              <Globe className="w-4 h-4 text-cyan-400" /> Security &amp; Cloudflare Shield
+            </h4>
+
+            <div className="space-y-2 text-xs">
+              <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-300 font-medium">Rate Limiter</span>
+                <span className={`font-bold ${shieldStatus?.rateLimiter ? 'text-emerald-400' : 'text-slate-400'}`}>
+                  {shieldStatus?.rateLimiter
+                    ? `ACTIVE (${shieldStatus.rateLimitAiPerMin}/m AI)`
+                    : 'CHECKING...'}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-300 font-medium">Security Headers</span>
+                <span className={`font-bold ${shieldStatus?.securityHeaders ? 'text-emerald-400' : 'text-slate-400'}`}>
+                  {shieldStatus?.securityHeaders ? 'ACTIVE' : 'CHECKING...'}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-300 font-medium">Cloudflare Image Engine</span>
+                <span className={`font-bold ${shieldStatus?.cloudflareConfigured ? 'text-emerald-400' : 'text-amber-300'}`}>
+                  {shieldStatus
+                    ? shieldStatus.cloudflareConfigured
+                      ? 'CONNECTED'
+                      : 'BUILTIN FALLBACK'
+                    : 'CHECKING...'}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800 flex items-center justify-between">
+                <span className="text-slate-300 font-medium">Turnstile / WAF Ready</span>
+                <span className={`font-bold ${shieldStatus?.turnstileConfigured ? 'text-emerald-400' : 'text-slate-400'}`}>
+                  {shieldStatus
+                    ? shieldStatus.turnstileConfigured
+                      ? 'ACTIVE'
+                      : 'OPTIONAL'
+                    : 'CHECKING...'}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Credentials stay strictly on the server via environment settings and are never exposed in the browser.
+            </p>
           </div>
 
         </div>
